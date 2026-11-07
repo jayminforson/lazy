@@ -15,7 +15,10 @@ protocol BuddyStreamingTranscriptionSession: AnyObject {
     func cancel()
 }
 
-protocol BuddyTranscriptionProvider {
+// Constrained to AnyObject on purpose: every engine here is a class (they
+// own sockets, tasks and recognizers), and M9.1's per-session selection
+// compares instances by identity, which only exists for class types.
+protocol BuddyTranscriptionProvider: AnyObject {
     var displayName: String { get }
     var requiresSpeechRecognitionPermission: Bool { get }
     var isConfigured: Bool { get }
@@ -40,6 +43,17 @@ enum BuddyTranscriptionProviderFactory {
         let provider = resolveProvider()
         print("🎙️ Transcription: using \(provider.displayName)")
         return provider
+    }
+
+    /// M9.1 — the engine used when there is NO network route. Every other
+    /// provider here talks to a server (AssemblyAI needs a token fetch AND
+    /// a live websocket), so with the route down they cannot return a
+    /// transcript at all — which is exactly how "the offline version did
+    /// not work" happened: seven hold-to-talk presses, zero words. Apple's
+    /// Speech framework is the only provider that can run entirely on the
+    /// Mac, and its session already forces on-device recognition.
+    static func makeOfflineProvider() -> any BuddyTranscriptionProvider {
+        AppleSpeechTranscriptionProvider()
     }
 
     private static func resolveProvider() -> any BuddyTranscriptionProvider {

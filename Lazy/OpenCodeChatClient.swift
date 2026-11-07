@@ -26,6 +26,14 @@ final class OpenCodeChatClient {
     /// How long to wait for the local server to come up after spawning it.
     private static let serverStartupTimeoutInSeconds: TimeInterval = 12
 
+    /// Hard deadline for `launchctl kickstart -k` (M9.3 B3). A healthy
+    /// kickstart exits in well under a second; this exists purely so a
+    /// launchctl wedged on a hung job can never hold the main thread.
+    private static let launchctlRestartDeadlineInSeconds: TimeInterval = 3
+
+    /// Grace period between SIGTERM and SIGKILL when terminating that child.
+    private static let launchctlTerminateGraceInSeconds: TimeInterval = 1
+
     /// Generous per-request timeout: multi-monitor screenshots are large and the
     /// "smart" model can reason for a while before replying.
     private static let requestTimeoutInSeconds: TimeInterval = 240
@@ -778,7 +786,7 @@ final class OpenCodeChatClient {
         }
 
         print("🧠 OpenCode bridge: server not healthy — restarting the LaunchAgent service")
-        if restartLaunchAgentService() {
+        if await restartLaunchAgentService() {
             if await waitForServerHealth() {
                 print("🧠 OpenCode bridge: service restart restored health")
                 lastHealthCheckSucceededAt = Date()
@@ -811,7 +819,22 @@ final class OpenCodeChatClient {
     /// Restarts the serve LaunchAgent via `launchctl kickstart -k` — kills a
     /// hung process and starts a fresh one immediately. Returns false when the
     /// job isn't loaded (the caller then falls back to a direct spawn).
-    private func restartLaunchAgentService() -> Bool {
+    ///
+    /// M9.3 B3 — this used to be a bare `waitUntilExit()` with no deadline.
+    /// Under `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor` it runs on the main
+    /// thread, so a launchctl wedged on a hung job (the exact M4.6 scenario)
+    /// froze the entire app for as long as launchctl felt like taking —
+    /// potentially forever. The wait is now an `await Task.sleep` poll, which
+    /// suspends the coroutine instead of blocking the thread, capped at
+    /// `launchctlRestartDeadlineInSeconds`.
+    ///
+    /// On timeout the child is terminated and this returns **true**, not
+    /// false: a job that isn't loaded makes launchctl exit non-zero almost
+    /// instantly (that is the fast path), whereas a launchctl that hangs has
+    /// usually already issued the kickstart and simply refused to exit. The
+    /// health poll downstream is the real arbiter, so routing there is both
+    /// safer and avoids a spurious direct spawn fighting for port 4096.
+    private func restartLaunchAgentService() async -> Bool {
         let restartProcess = Process()
         restartProcess.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         restartProcess.arguments = [
@@ -824,7 +847,36 @@ final class OpenCodeChatClient {
         } catch {
             return false
         }
-        restartProcess.waitUntilExit()
+
+        let startedAt = Date()
+        while restartProcess.isRunning,
+              Date().timeIntervalSince(startedAt) < Self.launchctlRestartDeadlineInSeconds {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        let elapsed = Date().timeIntervalSince(startedAt)
+        if restartProcess.isRunning {
+            BrainLog.line(
+                "⚠️ launchctl kickstart -k exceeded "
+                + "\(Int(Self.launchctlRestartDeadlineInSeconds))s — terminating it ("
+                + "\(Int(elapsed * 1000))ms)"
+            )
+            restartProcess.terminate()
+            let graceDeadline = Date().addingTimeInterval(Self.launchctlTerminateGraceInSeconds)
+            while restartProcess.isRunning && Date() < graceDeadline {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            // A child stuck in an uninterruptible wait ignores SIGTERM.
+            if restartProcess.isRunning {
+                kill(restartProcess.processIdentifier, SIGKILL)
+            }
+            return true
+        }
+
+        // A healthy kickstart is sub-second; anything slower is worth a line.
+        if elapsed >= 0.1 {
+            BrainLog.line("⏱ slow: restartLaunchAgentService → launchctl kickstart -k took \(Int(elapsed * 1000))ms")
+        }
         return restartProcess.terminationStatus == 0
     }
 

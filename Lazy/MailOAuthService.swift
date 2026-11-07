@@ -238,11 +238,22 @@ enum MailOAuthService {
 
     // MARK: Stored tokens (Keychain only)
 
-    static func storedTokens(for provider: MailProvider) -> OAuthTokens? {
-        guard let dictionary = KeychainStore.loadJSON(
-            service: KeychainStore.mailService,
-            account: provider.keychainAccount
-        ) else { return nil }
+    /// Reads the stored tokens. The Keychain read runs OFF the main thread
+    /// (M9.3 B5): SecItem's decrypt blocked main for 3–4.1 s per episode in
+    /// the M7.3 stall dumps, and this is the third and last `loadJSON` site —
+    /// `validTokens`/`refresh` were detached in M7.3, this one (launch-time
+    /// account restore + disconnect revocation) was missed. Same hoisted
+    /// service/account pattern: those are MainActor-isolated members under
+    /// default isolation, and reading them inside the @Sendable closure makes
+    /// the compiler demand an `await` there (probed — the hoisted form is
+    /// warning-clean). Parsing stays on the caller's actor.
+    static func storedTokens(for provider: MailProvider) async -> OAuthTokens? {
+        let service = KeychainStore.mailService
+        let account = provider.keychainAccount
+        let dictionary = await Task.detached {
+            KeychainStore.loadJSON(service: service, account: account)
+        }.value
+        guard let dictionary else { return nil }
         return OAuthTokens(dictionary: dictionary)
     }
 
@@ -366,8 +377,10 @@ enum MailOAuthService {
     }
 
     /// Best-effort revocation on disconnect (Lazy's revoke was non-fatal too).
-    static func revoke(_ provider: MailProvider) {
-        guard let tokens = storedTokens(for: provider),
+    /// Async because the token read is now off-main; the caller sequences this
+    /// BEFORE deleting the tokens, so revocation can never race the wipe.
+    static func revoke(_ provider: MailProvider) async {
+        guard let tokens = await storedTokens(for: provider),
               let revokeURL = revokeURL(for: provider)
         else { return }
         let token = tokens.refreshToken.isEmpty ? tokens.accessToken : tokens.refreshToken

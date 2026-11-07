@@ -78,8 +78,20 @@ class WindowPositionManager {
     /// Returns true if Screen Recording permission is granted.
     static func hasScreenRecordingPermission() -> Bool {
         let hasScreenRecordingPermissionNow = CGPreflightScreenCaptureAccess()
-        if hasScreenRecordingPermissionNow {
-            UserDefaults.standard.set(true, forKey: hasPreviouslyConfirmedScreenRecordingPermissionUserDefaultsKey)
+        // M9.3 B2 — this getter runs from refreshAllPermissions(), which polls
+        // every 1.5 s, and it used to perform a synchronous cfprefsd + disk
+        // write on EVERY call once the permission was granted: 40 writes a
+        // minute, all of them writing the same `true`. The flag only needs to
+        // record that we have seen the permission granted at least once, so it
+        // is now written exactly once — the steady state is a single
+        // in-memory `bool` read (served from CFPreferences' cache, no
+        // cfprefsd round-trip, no disk) plus the CGPreflight call itself.
+        if hasScreenRecordingPermissionNow,
+           !UserDefaults.standard.bool(forKey: hasPreviouslyConfirmedScreenRecordingPermissionUserDefaultsKey) {
+            // Timed so the one write that does happen still reports its cost.
+            BrainLog.slow("hasScreenRecordingPermission → UserDefaults.set (first grant)") {
+                UserDefaults.standard.set(true, forKey: hasPreviouslyConfirmedScreenRecordingPermissionUserDefaultsKey)
+            }
         }
         return hasScreenRecordingPermissionNow
     }

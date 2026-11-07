@@ -42,6 +42,25 @@ enum BrainLog {
         }
     }
 
+    /// M9.3 A3 — wraps a known main-thread operation so that when it is
+    /// slow it says so with a duration instead of hiding inside a stack
+    /// trace. One monotonic clock read on the happy path, and the write is
+    /// the same async queue `line` already uses, so a call site can stay
+    /// unconditional. Threshold defaults to 100 ms: normal for these
+    /// operations, pathological for anything the main thread owns.
+    nonisolated static func slow(
+        _ label: String,
+        thresholdMilliseconds: Double = 100,
+        _ operation: () -> Void
+    ) {
+        let started = ProcessInfo.processInfo.systemUptime
+        operation()
+        let elapsedMilliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1000
+        if elapsedMilliseconds >= thresholdMilliseconds {
+            line("⏱ slow: \(label) took \(Int(elapsedMilliseconds))ms")
+        }
+    }
+
     /// C-side timestamp — strftime instead of DateFormatter so nothing here
     /// touches actor-isolated or non-Sendable state (this runs from the
     /// stall reporter's thread and, in the worst case, a signal path).

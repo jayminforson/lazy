@@ -395,6 +395,9 @@ final class CompanionManager: ObservableObject {
     private var shortcutTransitionCancellable: AnyCancellable?
     private var voiceStateCancellable: AnyCancellable?
     private var audioPowerCancellable: AnyCancellable?
+    /// M9.3 A1 — counts `objectWillChange` deliveries so a re-render
+    /// heartbeat shows up as a number in brain.log instead of an inference.
+    private var publishStormCancellable: AnyCancellable?
     private var chatToggleCancellables = Set<AnyCancellable>()
     private var accessibilityCheckTimer: Timer?
     private var pendingKeyboardShortcutStartTask: Task<Void, Never>?
@@ -591,6 +594,16 @@ final class CompanionManager: ObservableObject {
         startPermissionPolling()
         bindVoiceStateObservation()
         bindAudioPowerLevel()
+        // M9.3 A1 — measure how often this object asks every observing view
+        // to re-render. `@Published` fires on every assignment even when the
+        // value is unchanged, so a poller re-setting the same Bool is an
+        // invisible full-tree invalidation; this makes it a logged rate.
+        publishStormCancellable = objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard self != nil else { return }
+                MainThreadStallReporter.notePublish()
+            }
         bindShortcutTransitions()
         // On-screen walkthrough card — observe guide/sheet state once.
         guideStepOverlay.startObserving()
@@ -602,6 +615,29 @@ final class CompanionManager: ObservableObject {
         // first turn already knows whether the cloud links are reachable
         // (unsatisfied route → local Ollama brain, no timeout budget burned).
         _ = NetworkStatusMonitor.shared
+
+        // M9.1 — the moment the route dies, load the local model in the
+        // background: ~20s for the default 9B (was ~5s for the old 3B) and
+        // must not be paid on top of the first question. Detached + awaited,
+        // so a wedged Ollama can never hold `start()`; `prewarm` swallows
+        // and logs its own failures.
+        NetworkStatusMonitor.shared.onWentOffline = { [ollamaBrainTransport] in
+            Task.detached(priority: .utility) {
+                await ollamaBrainTransport.prewarm()
+            }
+        }
+
+        // M9.1 — an offline press that the on-device engine cannot transcribe
+        // gets one honest spoken line instead of silence.
+        buddyDictationManager.onOfflineTranscriptionFailure = { [weak self] in
+            self?.speakOfflineVoiceUnavailableLine()
+        }
+
+        // The same guarantee for the ONLINE engine: a session that dies or
+        // returns no text used to end in a spinner that never resolved.
+        buddyDictationManager.onOnlineTranscriptionFailure = { [weak self] in
+            self?.speakTranscriptionProducedNoTextLine()
+        }
 
         // Warm the local OpenCode bridge (health + session checks) so the
         // first voice interaction doesn't pay for cold preflight round trips.
@@ -796,7 +832,16 @@ final class CompanionManager: ObservableObject {
         let previouslyHadAll = allPermissionsGranted
 
         let currentlyHasAccessibility = WindowPositionManager.hasAccessibilityPermission()
-        hasAccessibilityPermission = currentlyHasAccessibility
+        // M9.3 B1 — assign ONLY on a real transition. `@Published` fires
+        // objectWillChange on EVERY assignment even when the value is
+        // identical, and this poller runs every 1.5 s: the old unconditional
+        // writes re-evaluated every view observing CompanionManager 40×/minute
+        // while changing nothing. The monitor calls below stay unconditional —
+        // start() guards on `globalEventTap == nil` and stop() is a nil check,
+        // so both are idempotent and cheap; the expensive part was publishing.
+        if hasAccessibilityPermission != currentlyHasAccessibility {
+            hasAccessibilityPermission = currentlyHasAccessibility
+        }
 
         if currentlyHasAccessibility {
             globalPushToTalkShortcutMonitor.start()
@@ -804,10 +849,16 @@ final class CompanionManager: ObservableObject {
             globalPushToTalkShortcutMonitor.stop()
         }
 
-        hasScreenRecordingPermission = WindowPositionManager.hasScreenRecordingPermission()
+        let currentlyHasScreenRecording = WindowPositionManager.hasScreenRecordingPermission()
+        if hasScreenRecordingPermission != currentlyHasScreenRecording {
+            hasScreenRecordingPermission = currentlyHasScreenRecording
+        }
 
         let micAuthStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-        hasMicrophonePermission = micAuthStatus == .authorized
+        let currentlyHasMicrophone = micAuthStatus == .authorized
+        if hasMicrophonePermission != currentlyHasMicrophone {
+            hasMicrophonePermission = currentlyHasMicrophone
+        }
 
         // Debug: log permission state on changes
         if previouslyHadAccessibility != hasAccessibilityPermission
@@ -1129,6 +1180,17 @@ final class CompanionManager: ObservableObject {
     /// for flows that didn't start one (e.g. the microphone button) or when the
     /// pre-started capture failed.
     private func takeScreenshotForResponse() async throws -> [CompanionScreenCapture] {
+        // M9.2 — offline, don't capture at all. The local brain is text-only
+        // by design (the pulled qwen instruct models have no vision), so the
+        // screenshots would be captured, labeled and base64-shipped only to
+        // be ignored — and every cloud link that could have used them is
+        // unreachable anyway. The drill flag deliberately keeps the capture:
+        // with the network up, a failed offline rung still falls through to
+        // links that DO need the screen.
+        if !NetworkStatusMonitor.shared.isOnline {
+            LazyLatency.mark("screenshot-skipped-offline")
+            return []
+        }
         if let screenshotCaptureTask {
             self.screenshotCaptureTask = nil
             do {
@@ -1218,7 +1280,16 @@ final class CompanionManager: ObservableObject {
         // Fresh interaction — clear the per-reply system-voice fallback so a
         // failure from the previous reply doesn't bleed into this one (the
         // day-level quota lock, if any, is checked separately).
-        replyNeedsSystemVoiceFallback = false
+        //
+        // M9.2 — but START offline on the system voice. ElevenLabs is a
+        // cloud service: with the route down every attempt is a ~2s round
+        // trip that can only fail before falling back anyway. Seeding the
+        // flag here routes every existing voice branch straight to the
+        // local system voice, which removes the 2s stall AND the mislabeled
+        // "I can't reach my local brain" chip — that text came from an
+        // offline TTS error landing in the brain-error classifier, spoken
+        // at the exact moment the local brain had answered fine.
+        replyNeedsSystemVoiceFallback = !NetworkStatusMonitor.shared.isOnline
 
         // Voice interactions start the [latency] clock at key-down; typed
         // messages have no key-down, so start it here — otherwise every
@@ -1593,12 +1664,26 @@ final class CompanionManager: ObservableObject {
                         + "\n\n" + userMessageText
                 }
 
+                // M9.2 — decided ONCE, before any per-turn enrichment, so
+                // the offline brain never pays for context it cannot act on.
+                // The drill flag counts as offline: exercising the offline
+                // path faithfully IS the point of the flag.
+                let offlineBrainForced = UserDefaults.standard.bool(forKey: "clickyOfflineBrainOnly")
+                let isOfflineTurn = offlineBrainForced || !NetworkStatusMonitor.shared.isOnline
+
                 // B2 — bundled-skill injection: purely local match against
                 // the 38 bundled skills; matched bodies ride along AFTER the
                 // user's message (the catalog itself lives in the system
                 // prompt). No match = zero extra bytes.
                 var brainUserPrompt = enrichedUserPrompt
-                let matchedBundledSkills = BundledSkills.matchingEntries(forMessage: userMessageText)
+                // M9.2 — skipped offline: up to two FULL skill bodies (16KB
+                // each ≈ 4,000 tokens of tool documentation) handed to a
+                // model with no tools, no network and no screen. On a CPU
+                // that is tens of seconds of prompt evaluation buying
+                // nothing.
+                let matchedBundledSkills = isOfflineTurn
+                    ? []
+                    : BundledSkills.matchingEntries(forMessage: userMessageText)
                 if let skillInjectionBlock = BundledSkills.injectionBlock(for: matchedBundledSkills) {
                     print("📚 Bundled skills: injecting \(matchedBundledSkills.map(\.name).joined(separator: ", "))")
                     brainUserPrompt += "\n\n" + skillInjectionBlock
@@ -1608,14 +1693,18 @@ final class CompanionManager: ObservableObject {
                 // the brain can answer mail questions ("did the professor
                 // write?") without a separate tool. Zero bytes when no
                 // mailbox is connected or nothing recent exists.
-                if let mailAwareness = mailManager.mailAwarenessBlock() {
+                // M9.2 — also skipped offline: mail sync itself needs the
+                // network, so the block is stale by definition and it is
+                // exactly the context that primed "check your email".
+                if !isOfflineTurn, let mailAwareness = mailManager.mailAwarenessBlock() {
                     brainUserPrompt += "\n\n" + mailAwareness
                 }
 
                 // B1 nudge — walkthrough-shaped asks get an explicit on-turn
                 // reminder so the model can't skip the [GUIDE:] tags (the
                 // protocol lives in the system prompt; free models drift).
-                if Self.isWalkthroughPhrasing(userMessageText) {
+                // Offline there is no walkthrough to give, so no nudge.
+                if !isOfflineTurn, Self.isWalkthroughPhrasing(userMessageText) {
                     brainUserPrompt += "\n\nThis is a step-by-step walkthrough request — per the walkthrough tutoring instructions, append one [GUIDE:step] tag per step at the end of your reply."
                 }
 
@@ -1626,8 +1715,10 @@ final class CompanionManager: ObservableObject {
                 // never leak a raw marker into speech. Skipped when the
                 // transport already searched proactively (M4.5b) — the hook
                 // instruction is suppressed on those turns, so pointing at it
-                // would only confuse the model.
-                if geminiBrainTransport.isConfigured,
+                // would only confuse the model. Offline there is no search
+                // hook to point at either.
+                if !isOfflineTurn,
+                   geminiBrainTransport.isConfigured,
                    Self.needsCurrentInformation(userMessageText),
                    !Self.warrantsProactiveSearch(userMessageText) {
                     brainUserPrompt += "\n\nThis may need current information — if the answer could have changed recently, use your web search hook from your instructions first."
@@ -1649,16 +1740,27 @@ final class CompanionManager: ObservableObject {
                 // cloud links anyway — a stale monitor or the drill flag
                 // (network up) still get a real answer; truly offline, the
                 // usual timeout cascade ends at the honest failure line.
-                let offlineBrainForced = UserDefaults.standard.bool(forKey: "clickyOfflineBrainOnly")
-                if offlineBrainForced || !NetworkStatusMonitor.shared.isOnline {
+                if isOfflineTurn {
+                    // M9.1 — the decision itself is evidence: before this,
+                    // a turn that took this branch left no trace unless
+                    // Ollama answered, so "offline did nothing" was
+                    // indistinguishable from "offline never tried".
+                    BrainLog.line("chain: offline fast path → Ollama (\(offlineBrainForced ? "drill flag" : "no network route"))")
+                    // M9.2 — log what the local brain is actually being fed.
+                    // The 27–32s first-token cost was invisible until this
+                    // was measured; the prompt is the whole story.
+                    let offlinePromptCharacters = offlineCompanionSystemPrompt.count
+                    BrainLog.line("ollama: prompt=\(offlinePromptCharacters) chars (\(brainUserPrompt.count) chars user) — trimmed offline prompt (M9.2)")
                     do {
                         let streamedReply = try await ollamaBrainTransport.analyzeScreenshots(
                             images: labeledImages,
-                            systemPrompt: companionSystemPrompt,
+                            systemPrompt: offlineCompanionSystemPrompt,
                             userPrompt: brainUserPrompt,
-                            conversationHistoryPairs: conversationHistory.map { entry in
-                                (userPlaceholder: entry.userTranscript, assistantResponse: entry.assistantResponse)
-                            },
+                            // M9.2 — the SAME per-conversation memory the
+                            // cloud link uses, not the serve-link pairs
+                            // (those only ever carried typed turns, which is
+                            // why every offline turn logged history=0).
+                            conversationHistoryPairs: geminiBrainTransport.historyPairs(),
                             onSentenceReady: speakReply ? { [weak self] sentence in
                                 self?.handleEarlyReplySentence(sentence)
                             } : nil,
@@ -1672,6 +1774,13 @@ final class CompanionManager: ObservableObject {
                         )
                         fullResponseText = streamedReply.fullReplyText
                         alreadySpokenReplyPrefix = streamedReply.alreadySpokenReplyPrefix
+                        // M9.2 — record the offline turn in the per-chat
+                        // memory so the NEXT turn (offline or later online)
+                        // still has this context.
+                        geminiBrainTransport.rememberExchange(
+                            userTurnText: userMessageText,
+                            replyText: fullResponseText
+                        )
                     } catch {
                         if Task.isCancelled { throw CancellationError() }
                         // Drop any sentences the failed attempt already queued
@@ -1791,7 +1900,21 @@ final class CompanionManager: ObservableObject {
                             LazyAnalytics.trackResponseError(error: "worker: \(error.localizedDescription)")
                             let streamedReply = try await ollamaBrainTransport.analyzeScreenshots(
                                 images: labeledImages,
-                                systemPrompt: companionSystemPrompt,
+                                // The TRIMMED offline prompt, not the cloud
+                                // one. It carries the same voice/date/timezone/
+                                // honesty/persona block, and it is the only
+                                // safe prompt for a local model that now
+                                // receives a 640x360 downscale: the cloud
+                                // prompt teaches [POINT:x,y]/[DRAW:] in the
+                                // ORIGINAL screenshot's coordinate space (and
+                                // claims the images are dimension-labelled —
+                                // Ollama sends no labels), so a tag from it
+                                // would aim the cursor at the wrong pixel. It
+                                // also drops the ~1,200-token capability +
+                                // skill catalog a CPU-only model cannot use —
+                                // the 27–32s prompt-evaluation cost M9.2
+                                // measured.
+                                systemPrompt: offlineCompanionSystemPrompt,
                                 userPrompt: brainUserPrompt,
                                 conversationHistoryPairs: historyForAPI,
                                 onSentenceReady: speakReply ? { [weak self] sentence in
@@ -2124,7 +2247,10 @@ final class CompanionManager: ObservableObject {
                                     voiceState = .responding
                                 } catch {
                                     noteTTSSynthesisFailure(error)
-                                    let failureReason = Self.classifyResponseError(error)
+                                    // M9.2 — voice classifier, not the brain
+                                    // one: a dead voice service is not a dead
+                                    // brain.
+                                    let failureReason = Self.classifyVoiceServiceError(error)
                                     LazyAnalytics.trackTTSError(error: "[voice] \(failureReason) | \(error.localizedDescription)")
                                     print("⚠️ ElevenLabs TTS error: \(error)")
                                     speakRealTextWithSystemVoice(reason: failureReason, detail: error.localizedDescription, text: unspokenReplyText)

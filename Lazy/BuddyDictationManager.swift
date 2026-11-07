@@ -278,6 +278,16 @@ final class BuddyDictationManager: NSObject, ObservableObject {
     @Published private(set) var microphoneButtonRecordingStartedAt: Date?
     @Published private(set) var transcriptionProviderDisplayName = ""
     @Published var lastErrorMessage: String?
+    /// M9.1 — fired when the OFFLINE engine cannot transcribe (on-device
+    /// asset missing, speech permission denied). Wired by CompanionManager
+    /// to speak one honest line asking the user to type — the failure that
+    /// used to be pure silence is now a spoken answer.
+    var onOfflineTranscriptionFailure: (() -> Void)?
+    /// Fired when an ONLINE session (AssemblyAI) dies or comes back with no
+    /// text. Wired by CompanionManager to speak one honest line — the failure
+    /// that used to be pure silence is now a spoken answer, and it lands in
+    /// brain.log too.
+    var onOnlineTranscriptionFailure: (() -> Void)?
     @Published private(set) var currentPermissionProblem: BuddyDictationPermissionProblem?
 
     var isDictationInProgress: Bool {
@@ -298,7 +308,9 @@ final class BuddyDictationManager: NSObject, ObservableObject {
     }
 
     var needsInitialPermissionPrompt: Bool {
-        if transcriptionProvider.requiresSpeechRecognitionPermission {
+        // M9.1 — the OFFLINE engine needs the speech-recognition grant too,
+        // so the check follows whichever engine this press would use.
+        if effectiveTranscriptionProvider.requiresSpeechRecognitionPermission {
             return AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
                 || SFSpeechRecognizer.authorizationStatus() == .notDetermined
         }
@@ -306,7 +318,22 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         return AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
     }
 
-    private let transcriptionProvider: any BuddyTranscriptionProvider
+    private let defaultTranscriptionProvider: any BuddyTranscriptionProvider
+    /// M9.1 — cached alongside the default so the offline choice never
+    /// allocates: the session may need it at any moment, mid-reply included.
+    private let offlineTranscriptionProvider: any BuddyTranscriptionProvider
+    /// M9.1 — whether the session currently opening is on the offline
+    /// engine, so its failures can be answered honestly (see
+    /// `onOfflineTranscriptionFailure`) instead of dying silently.
+    private var activeSessionUsedOfflineProvider = false
+    /// M9.1 — the engine this session will actually use. Offline, cloud
+    /// transcription cannot reach its server, so Apple's on-device
+    /// recognizer takes over. One cached-bool read — zero cost online.
+    private var effectiveTranscriptionProvider: any BuddyTranscriptionProvider {
+        NetworkStatusMonitor.shared.isOnline
+            ? defaultTranscriptionProvider
+            : offlineTranscriptionProvider
+    }
     private let audioEngine = AVAudioEngine()
     private var activeTranscriptionSession: (any BuddyStreamingTranscriptionSession)?
     /// Rotated whenever a session is created or torn down; transcript/error
@@ -339,9 +366,10 @@ final class BuddyDictationManager: NSObject, ObservableObject {
     private var lastPermissionRequestCompletedAt: Date?
 
     override init() {
-        let transcriptionProvider = BuddyTranscriptionProviderFactory.makeDefaultProvider()
-        self.transcriptionProvider = transcriptionProvider
-        self.transcriptionProviderDisplayName = transcriptionProvider.displayName
+        let defaultTranscriptionProvider = BuddyTranscriptionProviderFactory.makeDefaultProvider()
+        self.defaultTranscriptionProvider = defaultTranscriptionProvider
+        self.offlineTranscriptionProvider = BuddyTranscriptionProviderFactory.makeOfflineProvider()
+        self.transcriptionProviderDisplayName = defaultTranscriptionProvider.displayName
         super.init()
     }
 
@@ -548,7 +576,21 @@ final class BuddyDictationManager: NSObject, ObservableObject {
                 from: error,
                 fallback: "couldn't start voice input. try again."
             )
-            print("❌ BuddyDictationManager: failed to start recognition session (\(transcriptionProvider.displayName)): \(error)")
+            // Read the effective provider fresh rather than the session flag:
+            // this catch also covers a failure that happened BEFORE the
+            // provider was picked (mic/engine start), where the flag would
+            // still hold the previous session's answer.
+            let failedOfflineEngine = effectiveTranscriptionProvider === offlineTranscriptionProvider
+            let failedProviderName = failedOfflineEngine
+                ? offlineTranscriptionProvider.displayName
+                : defaultTranscriptionProvider.displayName
+            print("❌ BuddyDictationManager: failed to start recognition session (\(failedProviderName)): \(error)")
+            // M9.1 — the offline engine can fail to even open (no recognizer
+            // for the locale); that press must still get a spoken answer.
+            if failedOfflineEngine {
+                BrainLog.line("transcription: offline engine could not open — \(error)")
+                onOfflineTranscriptionFailure?()
+            }
             // The microphone starts before the provider connects, so stop it
             // here — otherwise a failed connect leaves the engine running.
             audioEngine.stop()
@@ -619,12 +661,23 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         try audioEngine.start()
         LazyLatency.mark("mic-capturing")
 
-        print("🎙️ BuddyDictationManager: opening transcription provider \(transcriptionProvider.displayName)")
+        // M9.1 — pick the engine per PRESS, not per launch: the network can
+        // drop between sessions, and a session opened on a cloud engine
+        // while offline can never return a transcript.
+        let sessionProvider = effectiveTranscriptionProvider
+        let usedOfflineProvider = sessionProvider === offlineTranscriptionProvider
+        activeSessionUsedOfflineProvider = usedOfflineProvider
+        transcriptionProviderDisplayName = sessionProvider.displayName
+
+        print("🎙️ BuddyDictationManager: opening transcription provider \(sessionProvider.displayName)")
+        BrainLog.line(
+            "transcription: \(usedOfflineProvider ? "offline → \(sessionProvider.displayName)" : "online → \(sessionProvider.displayName)")"
+        )
 
         let sessionIdentifier = UUID()
         activeSessionIdentifier = sessionIdentifier
 
-        let activeTranscriptionSession = try await transcriptionProvider.startStreamingSession(
+        let activeTranscriptionSession = try await sessionProvider.startStreamingSession(
             keyterms: buildTranscriptionKeyterms(),
             onTranscriptUpdate: { [weak self] transcriptText in
                 Task { @MainActor in
@@ -729,11 +782,31 @@ final class BuddyDictationManager: NSObject, ObservableObject {
                 shouldSubmitFinalDraft: shouldAutomaticallySubmitFinalDraft
             )
         } else {
-            print("❌ Buddy dictation error (\(transcriptionProvider.displayName)): \(error)")
+            let failedProviderName = activeSessionUsedOfflineProvider
+                ? offlineTranscriptionProvider.displayName
+                : defaultTranscriptionProvider.displayName
+            print("❌ Buddy dictation error (\(failedProviderName)): \(error)")
             lastErrorMessage = userFacingErrorMessage(
                 from: error,
                 fallback: "couldn't transcribe that. try again."
             )
+            // M9.1 — an offline press that gets nowhere must not be silence:
+            // say so, and point at the path that still works (typing, which
+            // reaches the local Ollama brain without any network).
+            if activeSessionUsedOfflineProvider {
+                BrainLog.line("transcription: offline engine failed — \(error)")
+                onOfflineTranscriptionFailure?()
+            } else {
+                // Online failures used to be a print() to the Xcode console
+                // and nothing else, so brain.log stayed clean while the press
+                // produced nothing — the whole failure class was invisible in
+                // the evidence channel. cancelCurrentDictation() below cancels
+                // the finalize fallback, so this is also the LAST chance to
+                // answer the press out loud: without a line here the user got
+                // a spinner and silence.
+                BrainLog.line("transcription: \(failedProviderName) failed — \(error)")
+                onOnlineTranscriptionFailure?()
+            }
             cancelCurrentDictation(preserveDraftText: false)
         }
     }
@@ -748,6 +821,12 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         let finalDraftText = composeDraftText(withTranscribedText: latestRecognizedText)
         let finalTranscriptText = latestRecognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentDraftCallbacks = draftCallbacks
+        // Captured before resetSessionState() wipes the per-session flags —
+        // the empty-result report below has to name the engine that ran.
+        let usedOfflineProvider = activeSessionUsedOfflineProvider
+        let finishedProviderName = usedOfflineProvider
+            ? offlineTranscriptionProvider.displayName
+            : defaultTranscriptionProvider.displayName
 
         if !shouldSubmitFinalDraft && !finalDraftText.isEmpty {
             currentDraftCallbacks?.updateDraftText(finalDraftText)
@@ -760,7 +839,24 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         resetSessionState()
 
         guard shouldSubmitFinalDraft else { return }
-        guard !finalTranscriptText.isEmpty else { return }
+        guard !finalTranscriptText.isEmpty else {
+            // A press that reached the end of its life with nothing to send
+            // used to fall out of here on a bare `return`: no submit, no chip,
+            // no log line — so a dead transcription session was
+            // indistinguishable from an app that never answers (the reported
+            // "it just loads and nothing happens"). Report it and speak the
+            // honest line; brain.log names which engine came back empty.
+            BrainLog.line(
+                "transcription: no transcript arrived (\(finishedProviderName)) — session produced no text"
+            )
+            lastErrorMessage = "couldn't transcribe that. try again."
+            if usedOfflineProvider {
+                onOfflineTranscriptionFailure?()
+            } else {
+                onOnlineTranscriptionFailure?()
+            }
+            return
+        }
 
         currentDraftCallbacks?.submitDraftText(finalDraftText)
     }
@@ -904,13 +1000,20 @@ final class BuddyDictationManager: NSObject, ObservableObject {
             return false
         }
 
-        guard transcriptionProvider.requiresSpeechRecognitionPermission else {
+        // M9.1 — the offline engine is the only one needing this grant, and
+        // the configured default (AssemblyAI) never asks for it — so an
+        // offline press must trigger the request itself.
+        guard effectiveTranscriptionProvider.requiresSpeechRecognitionPermission else {
             return true
         }
 
         let hasSpeechRecognitionPermission = await requestSpeechRecognitionPermissionIfNeeded()
         guard hasSpeechRecognitionPermission else {
             lastErrorMessage = "speech recognition permission is required for push to talk."
+            if !NetworkStatusMonitor.shared.isOnline {
+                BrainLog.line("transcription: speech-recognition permission denied while offline")
+                onOfflineTranscriptionFailure?()
+            }
             return false
         }
 

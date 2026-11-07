@@ -4,6 +4,17 @@
 //
 //  Local fallback transcription provider backed by Apple's Speech framework.
 //
+//  M9.1 — also the OFFLINE engine (BuddyTranscriptionProviderFactory
+//  .makeOfflineProvider): the only provider that needs no server, so the
+//  one that still works when the network route is down. Its session forces
+//  requiresOnDeviceRecognition whenever the machine supports it, so
+//  recognition never silently falls back to Apple's cloud.
+//
+//  Known limit, honest by design: on-device recognition needs the speech
+//  asset for the locale to be present, and its accuracy sits below
+//  AssemblyAI's. When it cannot deliver, the session reports an error and
+//  the dictation manager asks the user to type instead of staying silent.
+//
 
 import AVFoundation
 import Foundation
@@ -18,7 +29,7 @@ struct AppleSpeechTranscriptionProviderError: LocalizedError {
 }
 
 final class AppleSpeechTranscriptionProvider: BuddyTranscriptionProvider {
-    let displayName = "Apple Speech"
+    let displayName = "Apple on-device"
     let requiresSpeechRecognitionPermission = true
     let isConfigured = true
     let unavailableExplanation: String? = nil

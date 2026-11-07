@@ -66,13 +66,20 @@ final class MailManager: ObservableObject {
 
     func start() {
         store.open()
-        restoreAccountStates()
-        // M4.5d: one-time rewrite of pre-timezone mail cards (dual time lines
-        // + corrected due). Runs before the first poll so a corrected due is
-        // judged against the fresh sync state.
-        backfillMailCardTimezonesIfNeeded()
-        startPolling()
-        reminderScheduler.start()
+        // M9.3 B5 — everything after the open runs as one ordered task so the
+        // Keychain reads inside restoreAccountStates (now off-main) finish
+        // BEFORE the first poll fires: otherwise a restored "no tokens" verdict
+        // could land after syncProvider had already recorded a spurious failed
+        // poll against an account that is about to be marked disconnected.
+        Task {
+            await restoreAccountStates()
+            // M4.5d: one-time rewrite of pre-timezone mail cards (dual time lines
+            // + corrected due). Runs before the first poll so a corrected due is
+            // judged against the fresh sync state.
+            backfillMailCardTimezonesIfNeeded()
+            startPolling()
+            reminderScheduler.start()
+        }
     }
 
     func stop() {
@@ -82,11 +89,11 @@ final class MailManager: ObservableObject {
         store.close()
     }
 
-    private func restoreAccountStates() {
+    private func restoreAccountStates() async {
         for provider in MailProvider.allCases {
             publishState(for: provider)
             let row = store.account(for: provider)
-            if row?.status == "connected", MailOAuthService.storedTokens(for: provider) == nil {
+            if row?.status == "connected", await MailOAuthService.storedTokens(for: provider) == nil {
                 // Account row without a Keychain token (e.g. token deleted
                 // externally) — the user must re-connect.
                 store.setAccountStatus("disconnected", for: provider)
@@ -125,12 +132,19 @@ final class MailManager: ObservableObject {
 
     func disconnect(_ provider: MailProvider) {
         print("📧 Mail(\(provider.rawValue)): disconnecting — revoking + wiping local rows")
-        MailOAuthService.revoke(provider)
-        MailOAuthService.deleteTokens(for: provider)
-        store.setAccountStatus("disconnected", for: provider)
-        store.setSyncCursor(nil, for: provider)
-        lastErrors[provider] = nil
-        publishState(for: provider)
+        // M9.3 B5 — revoke now reads the Keychain off-main (async), so the
+        // whole sequence runs as one ordered task: revocation must capture
+        // the token BEFORE deleteTokens wipes it, or a revoked-never token
+        // would stay live at the provider. Local state lands a runloop tick
+        // later — invisible, and still before any user can re-click.
+        Task {
+            await MailOAuthService.revoke(provider)
+            MailOAuthService.deleteTokens(for: provider)
+            store.setAccountStatus("disconnected", for: provider)
+            store.setSyncCursor(nil, for: provider)
+            lastErrors[provider] = nil
+            publishState(for: provider)
+        }
     }
 
     /// Explicit "sync now" (retry button in Settings; also fires right

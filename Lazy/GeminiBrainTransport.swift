@@ -826,7 +826,12 @@ final class GeminiBrainTransport {
 
     // MARK: - Conversation history
 
-    private func rememberExchange(userTurnText: String, replyText: String) {
+    /// M9.2 — demoted private→internal: the OFFLINE (Ollama) rung stores its
+    /// turns here too, so an offline conversation keeps the same per-chat
+    /// memory the cloud link gives it — same caps, same persistence, same
+    /// fresh-chat guard. Without this every offline turn logged
+    /// `history=0 exchanges` and follow-ups had no context at all.
+    func rememberExchange(userTurnText: String, replyText: String) {
         conversationHistoryMessages.append(ConversationHistoryMessage(role: "user", content: userTurnText))
         conversationHistoryMessages.append(ConversationHistoryMessage(role: "assistant", content: replyText))
 
@@ -847,6 +852,27 @@ final class GeminiBrainTransport {
 
     private static func encodedByteCount(of history: [ConversationHistoryMessage]) -> Int {
         (try? JSONEncoder().encode(history))?.count ?? 0
+    }
+
+    /// M9.2 — read side of the same store, shaped for the offline rung
+    /// (`OllamaBrainTransport` takes plain user/assistant pairs). The store
+    /// is a flat list of alternating roles, so it walks two at a time and
+    /// skips anything that doesn't pair up cleanly.
+    func historyPairs() -> [(userPlaceholder: String, assistantResponse: String)] {
+        var pairs: [(userPlaceholder: String, assistantResponse: String)] = []
+        var index = 0
+        while index + 1 < conversationHistoryMessages.count {
+            let userMessage = conversationHistoryMessages[index]
+            let assistantMessage = conversationHistoryMessages[index + 1]
+            if userMessage.role == "user", assistantMessage.role == "assistant" {
+                pairs.append((
+                    userPlaceholder: userMessage.content,
+                    assistantResponse: assistantMessage.content
+                ))
+            }
+            index += 2
+        }
+        return pairs
     }
 
     private func persistHistory() {

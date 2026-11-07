@@ -45,6 +45,17 @@ final class MailStore {
             return
         }
         exec("PRAGMA journal_mode=WAL;")
+        // M9.3 B4 — the captured freeze stack was
+        // `sqlite3PagerCommitPhaseOne → pagerWalFrames → unixSync`: an fsync
+        // on EVERY commit, executed on the main thread (MailStore is
+        // MainActor by default). SQLite's documented WAL setting is
+        // synchronous=NORMAL, which drops the per-commit fsync and only
+        // syncs at checkpoint — for this workload (a handful of rows per
+        // 90 s poll) checkpoints are rare, so commits stop touching disk
+        // entirely. Trade-off: a crash can lose the last few transactions
+        // but cannot corrupt the DB — acceptable for a mail/board cache,
+        // and exactly the stall this removes.
+        exec("PRAGMA synchronous=NORMAL;")
         exec("PRAGMA foreign_keys=ON;")
         migrateIfNeeded()
         print("📧 MailStore: open at \(databasePath)")
@@ -223,7 +234,14 @@ final class MailStore {
     private func exec(_ sql: String) -> Bool {
         guard let db else { return false }
         var errorMessage: UnsafeMutablePointer<CChar>?
-        let result = sqlite3_exec(db, sql, nil, nil, &errorMessage)
+        // M9.3 A3 — every raw-SQL write ends in a commit, and a stall dump
+        // has already been caught in sqlite3PagerCommitPhaseOne → unixSync
+        // (an fsync) with MailStore on the main actor. Timed so a slow
+        // commit is a number in brain.log instead of an anonymous stall.
+        var result: Int32 = SQLITE_OK
+        BrainLog.slow("MailStore.exec → sqlite3_exec (commit/fsync)") {
+            result = sqlite3_exec(db, sql, nil, nil, &errorMessage)
+        }
         if result != SQLITE_OK {
             let text = errorMessage.map { String(cString: $0) } ?? "?"
             print("📧 MailStore: exec failed — \(text)")

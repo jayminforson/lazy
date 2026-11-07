@@ -57,6 +57,26 @@ enum MainThreadStallReporter {
     nonisolated(unsafe) private static var hasReportedStall = false
     nonisolated(unsafe) private static var isStarted = false
 
+    // M9.3 A2 — what the MACHINE was doing at the stall instant. A stack
+    // alone cannot separate "our main thread is doing expensive work" from
+    // "the machine is saturated and everything is slow", and both were live
+    // hypotheses for the 40–60 s freezes. The watchdog formats this into a
+    // pre-allocated buffer BEFORE signalling, so the handler only ever
+    // write(2)s a finished C string — it never formats, never allocates,
+    // never runs a process (same discipline as frameBuffer above).
+    nonisolated(unsafe) fileprivate static var contextBuffer: UnsafeMutablePointer<CChar>?
+    nonisolated(unsafe) fileprivate static var contextLength = 0
+    nonisolated private static let contextCapacity = 512
+
+    // M9.3 A1 — @Published storm counter. `@Published` fires
+    // `objectWillChange` on EVERY assignment, even when the value is
+    // identical, so a poller that re-sets the same Bool invalidates every
+    // observing view while changing nothing. Main-actor state only (the
+    // sink and this both run on main) — deliberately lock-free.
+    private static var publishWindowStart: TimeInterval = 0
+    private static var publishCountInWindow = 0
+    private static var lastPublishReport: TimeInterval = 0
+
     nonisolated private static let stallThresholdSeconds: TimeInterval = 3
 
     /// Call once at launch, from the main thread.
@@ -70,6 +90,10 @@ enum MainThreadStallReporter {
         // Pre-allocate the handler's backtrace buffer (M4.5e ② hardening:
         // allocation-free signal handler — see frameBuffer above).
         frameBuffer = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: 64)
+        // Pre-allocate the stall-context buffer too (M9.3 A2) — written by
+        // the watchdog, read by the handler, never allocated at runtime.
+        contextBuffer = UnsafeMutablePointer<CChar>.allocate(capacity: contextCapacity)
+        contextBuffer?.initialize(repeating: 0, count: contextCapacity)
         // Console backpressure protection (M4.5e ①): from here on no
         // print()/write() to the Xcode console can block any thread.
         makeConsoleWritesNonBlocking()
@@ -142,7 +166,18 @@ enum MainThreadStallReporter {
                 if windowWorstGap > 0 {
                     let worst = String(format: "%.2f", windowWorstGap)
                     let blocked = String(format: "%.2f", windowWorstGap - 1.0)
-                    BrainLog.line("⏳ gap trail: worst beat gap \(worst)s in the last 5s — ~\(blocked)s of main-thread block (healthy ≈ 1.00s)")
+                    var line = "⏳ gap trail: worst beat gap \(worst)s in the last 5s — ~\(blocked)s of main-thread block (healthy ≈ 1.00s)"
+                    // M9.3 A2 — these sub-3 s blocks are the beachballs the
+                    // user actually feels, so they get load context too. One
+                    // getloadavg call (no process spawn) — the expensive ps
+                    // sample is reserved for full stalls.
+                    if windowWorstGap > 2.0 {
+                        var loads = [Double](repeating: 0, count: 3)
+                        if getloadavg(&loads, 3) == 3 {
+                            line += String(format: " · load %.2f %.2f %.2f", loads[0], loads[1], loads[2])
+                        }
+                    }
+                    BrainLog.line(line)
                 }
                 windowStart = now
                 windowWorstGap = 0
@@ -153,6 +188,10 @@ enum MainThreadStallReporter {
                     let seconds = String(format: "%.1f", gap)
                     BrainLog.line("🛑 STALL: main thread unanswered for \(seconds)s — dumping its stack (also on stderr)")
                     print("🛑 STALL: main thread unanswered for \(seconds)s — main-thread stack dump follows")
+                    // M9.3 A2 — snapshot the machine FIRST (this thread is
+                    // alive even though main is wedged), then signal. The
+                    // handler only writes what is already formatted here.
+                    captureStallContext()
                     signalMainThreadForDump()
                 }
             } else if hasReportedStall {
@@ -168,6 +207,105 @@ enum MainThreadStallReporter {
     nonisolated private static func signalMainThreadForDump() {
         guard let thread = mainThread else { return }
         pthread_kill(thread, SIGUSR2)
+    }
+
+    // MARK: - Stall context (M9.3 A2)
+
+    /// Watchdog thread only — runs while main is wedged (that is the point).
+    /// Fills the pre-formatted buffer; the signal handler later writes it
+    /// verbatim with no formatting of its own.
+    nonisolated private static func captureStallContext() {
+        guard let buffer = contextBuffer else { return }
+
+        // Load averages — the machine-wide saturation signal. On this
+        // 8-thread i9, a 1-minute load past ~8 means the box is oversubscribed
+        // and EVERY main-thread call is paying for it.
+        var loads = [Double](repeating: 0, count: 3)
+        let loadCount = Int(getloadavg(&loads, 3))
+
+        // Who else wants the CPU, and how big everyone's footprint is. Once
+        // per stall episode (not per beat), so healthy runs pay nothing.
+        // Per-process RSS doubles as the leak signal: a growing `Lazy` row
+        // is an app-side leak, which "restart fixes it" was papering over.
+        var topText = "n/a"
+        var ourRSS = -1
+        let ourPID = getpid()
+        let sample = Process()
+        sample.executableURL = URL(fileURLWithPath: "/bin/ps")
+        sample.arguments = ["-Ao", "pcpu=,rss=,pid=,comm="]
+        let pipe = Pipe()
+        sample.standardOutput = pipe
+        sample.standardError = FileHandle.nullDevice
+        do {
+            try sample.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            sample.waitUntilExit()
+            var rows: [(cpu: Double, rssKB: Int, name: String)] = []
+            for rawLine in String(data: data, encoding: .utf8)?.split(separator: "\n") ?? [] {
+                let parts = rawLine.split(separator: " ", omittingEmptySubsequences: true)
+                guard parts.count >= 4,
+                      let cpu = Double(parts[0]),
+                      let rss = Int(parts[1]),
+                      let pid = Int(parts[2]) else { continue }
+                let name = parts[3...].joined(separator: " ")
+                if pid == Int(ourPID) { ourRSS = rss }
+                rows.append((cpu, rss, name))
+            }
+            let busiest = rows.sorted { $0.cpu > $1.cpu }.prefix(3)
+            if !busiest.isEmpty {
+                topText = busiest
+                    .map { String(format: "%@ %.0f%% %.0fMB", $0.name, $0.cpu, Double($0.rssKB) / 1024) }
+                    .joined(separator: " | ")
+            }
+        } catch {
+            topText = "ps unavailable"
+        }
+
+        var context = "ctx: load"
+        if loadCount == 3 {
+            context += String(format: " %.2f %.2f %.2f", loads[0], loads[1], loads[2])
+        } else {
+            context += " n/a"
+        }
+        context += ourRSS >= 0 ? String(format: " · app rss %.0fMB", Double(ourRSS) / 1024) : " · app rss n/a"
+        context += " · top: \(topText)\n"
+
+        // Copy into the pre-allocated buffer by hand: no Swift String
+        // survives into the handler, and bitPattern avoids the Int8 trap on
+        // UTF-8 bytes >= 128.
+        let bytes = Array(context.utf8)
+        let count = min(bytes.count, contextCapacity - 1)
+        for index in 0..<count {
+            buffer[index] = CChar(bitPattern: bytes[index])
+        }
+        buffer[count] = 0
+        contextLength = count
+    }
+
+    // MARK: - @Published storm counter (M9.3 A1)
+
+    /// Main actor only (default isolation) — called from the
+    /// `objectWillChange` sink, so the counter needs no lock. Reports at
+    /// most once a minute so brain.log gains ~1 line/min rather than one
+    /// per invalidation.
+    static func notePublish() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if publishWindowStart == 0 { publishWindowStart = now }
+        publishCountInWindow += 1
+        let elapsed = now - publishWindowStart
+        guard elapsed >= 5 else { return }
+        let rate = Double(publishCountInWindow) / elapsed
+        // ≥1/s means something is republishing continuously — a healthy idle
+        // app publishes ~0/s, an interaction bursts, a poller holds a floor.
+        if rate >= 1.0, now - lastPublishReport >= 60 {
+            lastPublishReport = now
+            BrainLog.line(
+                "🫀 pub storm: \(publishCountInWindow) objectWillChange in \(Int(elapsed))s "
+                + "(\(String(format: "%.1f", rate))/s)"
+            )
+        }
+        publishWindowStart = now
+        publishCountInWindow = 0
     }
 
     // MARK: - Signal handler (runs on the main thread's own stack)
@@ -222,6 +360,12 @@ nonisolated private func handleStallSignal(_ signal: Int32) {
     let fd = MainThreadStallReporter.logFileDescriptor
     if fd >= 0 {
         write(fd, bannerBytes, bannerLength)
+        // M9.3 A2 — machine context the watchdog formatted BEFORE signalling:
+        // already a finished C string, so this is a plain write (safe here).
+        if let context = MainThreadStallReporter.contextBuffer,
+           MainThreadStallReporter.contextLength > 0 {
+            write(fd, context, MainThreadStallReporter.contextLength)
+        }
         backtrace_symbols_fd(frames, frameCount, fd)
     }
     write(STDERR_FILENO, bannerBytes, bannerLength)

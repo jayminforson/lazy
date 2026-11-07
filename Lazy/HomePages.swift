@@ -923,6 +923,15 @@ struct HomeSettingsPage: View {
                         Text(offlineBrainStatusLine)
                             .font(.system(size: 12))
                             .foregroundColor(DS.Colors.textTertiary)
+                        // M9.1 — the brain was never the whole story: voice
+                        // needs a TRANSCRIBER, and the cloud one cannot run
+                        // offline. Say what actually happens instead of
+                        // leaving the user pressing a key that does nothing.
+                        Text("offline voice uses on-device Apple speech — if it can't hear you, I'll say so and you can type")
+                            .font(.system(size: 11))
+                            .foregroundColor(DS.Colors.textTertiary)
+                            .opacity(0.85)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .task {
                         let configuredModel = UserDefaults.standard.string(

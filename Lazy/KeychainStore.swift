@@ -55,8 +55,16 @@ enum KeychainStore {
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
+        // M9.3 A3 — every Keychain read funnels here, and a stall dump has
+        // already been caught with SecItemCopyMatching on the main stack.
+        // securityd can block for seconds under load, and `nonisolated` does
+        // NOT move a synchronous call off the calling thread — it only marks
+        // it callable from any. Timed so the frequency and cost are logged.
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        var status = errSecSuccess
+        BrainLog.slow("KeychainStore.load → SecItemCopyMatching") {
+            status = SecItemCopyMatching(query as CFDictionary, &result)
+        }
         guard status == errSecSuccess, let data = result as? Data else { return nil }
         return data
     }

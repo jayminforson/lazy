@@ -23,11 +23,27 @@ final class NetworkStatusMonitor {
     /// write it; reads are synchronous from `respond` (also main actor).
     @MainActor private(set) var isOnline = true
 
+    /// M9.1 — fired once per true→false transition (never while online) so
+    /// the offline brain can start loading its ~2GB model the instant the
+    /// route dies, instead of making the first question pay the cold load.
+    /// Wired from `CompanionManager.start()`; a nil hook is a no-op, so an
+    /// unwired monitor behaves exactly like M9.
+    @MainActor var onWentOffline: (() -> Void)?
+
     private init() {
         monitor.pathUpdateHandler = { [weak self] path in
             let online = path.status == .satisfied
             Task { @MainActor [weak self] in
-                self?.isOnline = online
+                guard let self else { return }
+                let wasOnline = self.isOnline
+                self.isOnline = online
+                // Only a real online→offline EDGE fires: NWPathMonitor can
+                // re-report the same state (interface flaps, VPN churn) and
+                // re-firing would reload a model that is already warm.
+                if wasOnline, !online {
+                    BrainLog.line("network: route lost — pre-warming the offline brain")
+                    self.onWentOffline?()
+                }
             }
         }
         monitor.start(queue: queue)

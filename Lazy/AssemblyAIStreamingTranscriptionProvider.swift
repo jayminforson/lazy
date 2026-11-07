@@ -240,6 +240,16 @@ private final class AssemblyAIStreamingTranscriptionSession: NSObject, BuddyStre
     private var storedTurnTranscriptsByOrder: [Int: StoredTurnTranscript] = [:]
     private var explicitFinalTranscriptDeadlineWorkItem: DispatchWorkItem?
 
+    /// Per-press audio accounting, so a press that comes back empty is
+    /// diagnosable from brain.log alone. Three outcomes become distinguishable:
+    /// nothing received (microphone/tap produced no audio), received-but-not-
+    /// sent (PCM16 conversion dropped it), or sent-and-never-answered (the
+    /// session itself). Diagnostic counters, not control state.
+    private var receivedAudioBufferCount = 0
+    private var receivedAudioFrameCount = 0
+    private var sentAudioByteCount = 0
+    private var droppedByConversionCount = 0
+
     init(
         apiKey: String?,
         temporaryToken: String?,
@@ -297,10 +307,17 @@ private final class AssemblyAIStreamingTranscriptionSession: NSObject, BuddyStre
     }
 
     func appendAudioBuffer(_ audioBuffer: AVAudioPCMBuffer) {
+        receivedAudioBufferCount += 1
+        receivedAudioFrameCount += Int(audioBuffer.frameLength)
+
         guard let audioPCM16Data = audioPCM16Converter.convertToPCM16Data(from: audioBuffer),
               !audioPCM16Data.isEmpty else {
+            // Silent today: a converter that refuses every buffer turns a
+            // perfectly healthy session into one that hears nothing at all.
+            droppedByConversionCount += 1
             return
         }
+        sentAudioByteCount += audioPCM16Data.count
 
         sendQueue.async { [weak self] in
             guard let self, let webSocketTask = self.webSocketTask else { return }
@@ -313,6 +330,13 @@ private final class AssemblyAIStreamingTranscriptionSession: NSObject, BuddyStre
     }
 
     func requestFinalTranscript() {
+        // Logged at the end of the press: by now the buffered utterance has
+        // been flushed and the tap is about to stop, so these counts are final
+        // and say exactly what AssemblyAI was given to work with.
+        BrainLog.line(
+            "transcription: audio to session — received \(receivedAudioBufferCount) buffer(s) (\(receivedAudioFrameCount) frames), sent \(sentAudioByteCount) bytes, dropped \(droppedByConversionCount)"
+        )
+
         stateQueue.async {
             guard !self.hasDeliveredFinalTranscript else { return }
             self.isAwaitingExplicitFinalTranscript = true

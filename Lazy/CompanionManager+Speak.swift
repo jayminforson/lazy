@@ -49,6 +49,22 @@ extension CompanionManager {
         return "something went wrong: \(String(text.prefix(140)))"
     }
 
+    /// M9.2 — voice-service failures get their OWN honest line. They used to
+    /// route through `classifyResponseError`, which is the BRAIN classifier:
+    /// an offline ElevenLabs error contains "offline", so it matched that
+    /// branch and the chip (and, with no reply text, the speech) reported
+    /// "I can't reach my local brain — is the opencode server running?" at
+    /// the exact moment the local brain had answered perfectly. A dead
+    /// voice service is not a dead brain, and the two must never be
+    /// confused again.
+    static func classifyVoiceServiceError(_ error: Error) -> String {
+        let lowerDescription = (error as NSError).localizedDescription.lowercased()
+        if lowerDescription.contains("quota") || lowerDescription.contains("exceed") {
+            return "my voice service is over its limit, so I'm using my system voice."
+        }
+        return "my voice service is unreachable right now, so I'm using my system voice."
+    }
+
     /// Persists the last failure so the panel can show it after a restart —
     /// next time, no console archaeology needed to name the broken leg.
     func recordLastError(_ message: String) {
@@ -120,6 +136,35 @@ extension CompanionManager {
         // the reason only lands in the last-error chip. Only when somehow
         // no text exists is the honest reason all there is to say.
         speakViaSystemVoice(trimmed.isEmpty ? reason : trimmed)
+    }
+
+    /// M9.1 — offline voice with no working on-device engine. The failure
+    /// used to be pure silence (seven hold-to-talk presses, zero words),
+    /// which reads as "the app is broken"; now it says exactly what is
+    /// wrong and names the path that still works — typing reaches the
+    /// local Ollama brain with no network at all. Spoken through the
+    /// SYSTEM voice on purpose: ElevenLabs is cloud, so it cannot deliver
+    /// this line either.
+    func speakOfflineVoiceUnavailableLine() {
+        stopAllSpeechNow()
+        speakRealTextWithSystemVoice(
+            reason: "offline voice transcription unavailable",
+            detail: "on-device speech could not transcribe this turn",
+            text: "I'm offline, so I can't transcribe your voice right now — type your question and I'll answer it locally."
+        )
+    }
+
+    /// An ONLINE transcription press came back empty or errored. Same rule as
+    /// every other failure (M1.5 / rule 3): speak REAL content through the
+    /// system voice, no preamble — the reason goes to the chip, not to speech.
+    /// This is the line that replaces the spinner that never resolved.
+    func speakTranscriptionProducedNoTextLine() {
+        stopAllSpeechNow()
+        speakRealTextWithSystemVoice(
+            reason: "voice transcription produced no text",
+            detail: "the transcription session ended without a transcript",
+            text: "I didn't catch that — try once more, or type your question and I'll answer it."
+        )
     }
 
     /// One-shot system-voice playback. Kept in a single function so the
@@ -220,7 +265,9 @@ extension CompanionManager {
             voiceState = .responding
         } catch {
             noteTTSSynthesisFailure(error)
-            let failureReason = Self.classifyResponseError(error)
+            // M9.2 — voice classifier, not the brain one: an offline TTS
+            // error must never claim the brain is unreachable.
+            let failureReason = Self.classifyVoiceServiceError(error)
             LazyAnalytics.trackTTSError(error: "[voice] \(failureReason) | \(error.localizedDescription)")
             print("⚠️ ElevenLabs TTS error: \(error)")
             speakRealTextWithSystemVoice(reason: failureReason, detail: error.localizedDescription, text: outcomeLine)
