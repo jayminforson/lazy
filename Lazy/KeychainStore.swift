@@ -43,6 +43,9 @@ enum KeychainStore {
 
         if status != errSecSuccess {
             print("🔐 Keychain: save \(service)/\(account) failed (OSStatus \(status))")
+            // The console dies with Xcode — a silent save failure would look
+            // exactly like "tokens vanished" in a post-mortem.
+            BrainLog.line("🔐 Keychain: save \(account) failed (OSStatus \(status))")
         }
         return status == errSecSuccess
     }
@@ -78,6 +81,11 @@ enum KeychainStore {
         let status = SecItemDelete(query as CFDictionary)
         if status != errSecSuccess, status != errSecItemNotFound {
             print("🔐 Keychain: delete \(service)/\(account) failed (OSStatus \(status))")
+            // The 2026-11 disconnect anomaly: the DB flipped to disconnected
+            // but the tokens SURVIVED — this failure was console-only, so
+            // the failed delete was invisible. Now it reaches brain.log and
+            // names the consequence.
+            BrainLog.line("🔐 Keychain: delete \(account) failed (OSStatus \(status)) — tokens may have survived")
         }
     }
 

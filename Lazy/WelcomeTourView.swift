@@ -56,17 +56,20 @@ struct WelcomeTourView: View {
         return VStack(spacing: 0) {
             VStack(spacing: 16) {
                 NotchEyesPairView()
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(ClickyTheme.notchBlack))
                     .frame(height: 34)
                     .padding(.top, 6)
 
                 Text(beat.title)
                     .font(.system(size: 20, weight: .bold))
-                    .foregroundColor(DS.Colors.textPrimary)
+                    .foregroundColor(HomeTheme.textPrimary)
                     .multilineTextAlignment(.center)
 
                 Text(beat.body)
                     .font(.system(size: 14))
-                    .foregroundColor(DS.Colors.textSecondary)
+                    .foregroundColor(HomeTheme.textSecondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity)
@@ -78,7 +81,7 @@ struct WelcomeTourView: View {
                             .fill(
                                 index == manager.beatIndex
                                     ? DS.Colors.accent
-                                    : Color.white.opacity(index < manager.beatIndex ? 0.45 : 0.16)
+                                    : HomeTheme.fill(index < manager.beatIndex ? 0.45 : 0.16)
                             )
                             .frame(width: 7, height: 7)
                             .scaleEffect(index == manager.beatIndex ? 1.25 : 1.0)
@@ -92,7 +95,7 @@ struct WelcomeTourView: View {
             .padding(.bottom, 20)
 
             Rectangle()
-                .fill(Color.white.opacity(0.06))
+                .fill(HomeTheme.fill(0.06))
                 .frame(height: 1)
 
             HStack {
@@ -102,7 +105,7 @@ struct WelcomeTourView: View {
                     } label: {
                         Text("Skip")
                             .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(DS.Colors.textTertiary)
+                            .foregroundColor(HomeTheme.textTertiary)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
                     }

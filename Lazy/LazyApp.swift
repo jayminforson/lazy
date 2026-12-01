@@ -44,15 +44,10 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
 
         menuBarPanelManager = MenuBarPanelManager(companionManager: companionManager)
 
-        // Home dashboard: opened from the notch sheet header's house button.
+        // Home: grows out of the notch when you click it (UI5).
         let home = HomeWindowManager(companionManager: companionManager)
         homeWindowManager = home
-        companionManager.setNotchChatHomeHandler { [weak self] in
-            // Close the chat sheet first — it floats above every window
-            // level and would cover the dashboard.
-            self?.companionManager.closeNotchChatSheet()
-            self?.homeWindowManager?.show()
-        }
+        companionManager.attachHomeWindow(home)
 
         // Welcome tour: replayable from Home → Settings.
         let tour = WelcomeTourManager()

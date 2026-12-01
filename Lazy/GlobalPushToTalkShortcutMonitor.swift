@@ -18,8 +18,14 @@ final class GlobalPushToTalkShortcutMonitor: ObservableObject {
     /// Fires on ctrl+cmd+a — HeyClicky's shortcut for toggling the notch chat.
     /// The key event still passes through to the focused app untouched.
     let chatTogglePublisher = PassthroughSubject<Void, Never>()
+    /// S5 — ctrl+cmd+p toggles pen (draw-on-screen) mode.
+    let drawModeTogglePublisher = PassthroughSubject<Void, Never>()
+    /// S5 — Esc seen system-wide, so pen mode can always be left even when
+    /// Clicky isn't the active app (the listen-only tap never swallows it).
+    let escapePublisher = PassthroughSubject<Void, Never>()
 
     private static let chatToggleKeyCode: UInt16 = 0 // "a"
+    private static let drawModeToggleKeyCode: UInt16 = 35 // "p"
 
     private var globalEventTap: CFMachPort?
     private var globalEventTapRunLoopSource: CFRunLoopSource?
@@ -130,6 +136,16 @@ final class GlobalPushToTalkShortcutMonitor: ObservableObject {
            event.flags.contains(.maskCommand),
            event.flags.contains(.maskControl) {
             chatTogglePublisher.send()
+        }
+        if eventType == .keyDown,
+           eventKeyCode == Self.drawModeToggleKeyCode,
+           event.flags.contains(.maskCommand),
+           event.flags.contains(.maskControl),
+           event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+            drawModeTogglePublisher.send()
+        }
+        if eventType == .keyDown, eventKeyCode == 53 {
+            escapePublisher.send()
         }
 
         for shortcutTransition in shortcutTransitions {

@@ -36,14 +36,20 @@ final class ElevenLabsTTSClient {
     /// (HTTP 4xx quota/auth, 5xx after retry, the simulate seam) — the owner
     /// switches this reply to the system voice. Transient network errors are
     /// NOT reported; they keep the old skip-and-continue behavior.
-    var onQueueFailure: ((Error) -> Void)?
+    /// Fired when queued synthesis fails for good: the error plus every
+    /// sentence that never reached audio.
+    var onQueueFailure: ((Error, String) -> Void)?
 
     init(proxyURL: String) {
         self.proxyURL = URL(string: proxyURL)!
 
         let configuration = URLSessionConfiguration.default
-        configuration.timeoutIntervalForRequest = 30
-        configuration.timeoutIntervalForResource = 60
+        // Flash synthesis answers in well under a second; anything slower is
+        // a stall, and the user is waiting in silence. 30/60 s (plus a retry)
+        // could hold the first word back for over a minute — at 10 s the
+        // queue gives up and hands the words to the system voice instead.
+        configuration.timeoutIntervalForRequest = 10
+        configuration.timeoutIntervalForResource = 20
         self.session = URLSession(configuration: configuration)
     }
 
@@ -76,8 +82,8 @@ final class ElevenLabsTTSClient {
             let isTransient = nsError.domain == NSURLErrorDomain
                 || (nsError.domain == "ElevenLabsTTS" && nsError.code >= 500)
             guard isTransient else { throw error }
-            print("↻ ElevenLabs TTS: transient failure — retrying once in 2s: \(error)")
-            try await Task.sleep(nanoseconds: 2_000_000_000)
+            print("↻ ElevenLabs TTS: transient failure — retrying once: \(error)")
+            try await Task.sleep(nanoseconds: 500_000_000)
             try Task.checkCancellation()
             return try await fetchAudioData(for: text)
         }
@@ -142,22 +148,21 @@ final class ElevenLabsTTSClient {
                 LazyLatency.markFirstTTSPaudio()
                 print("🔊 ElevenLabs TTS: playing queued sentence (\(data.count / 1024)KB)")
             } catch {
-                if error is CancellationError { return }
-                let nsError = error as NSError
-                if nsError.domain != NSURLErrorDomain {
-                    // Non-transient (quota/auth/HTTP/seam): report it and drop
-                    // the queue — the owner speaks the rest via system voice
-                    // instead of letting the reply fall silent.
-                    print("⚠️ ElevenLabs TTS: queued sentence failed permanently: \(error)")
-                    onQueueFailure?(error)
-                    pendingSentences.removeAll()
-                    prefetchedSentenceTask = nil
-                    isDrainingSentenceQueue = false
-                    return
-                }
-                // Transient network failure — skip the sentence and keep
-                // going; one failed synthesis shouldn't silence the rest.
-                print("⚠️ ElevenLabs TTS: queued sentence failed, skipping: \(error)")
+                if error is CancellationError || generation != sentenceQueueGeneration { return }
+                // Any failure that survived the retry (quota/auth/HTTP, or a
+                // network stall): drop the queue and hand the owner EVERY
+                // unspoken word — this sentence plus the rest — so it is
+                // spoken via the system voice instead of skipped. (Skipping
+                // a failed sentence silently lost words; and a failure after
+                // the reply had finished used to drop the remainder with no
+                // one left to speak it.)
+                let unspokenText = ([sentence] + pendingSentences).joined(separator: " ")
+                print("⚠️ ElevenLabs TTS: queued sentence failed — handing the rest to the system voice: \(error)")
+                pendingSentences.removeAll()
+                prefetchedSentenceTask = nil
+                isDrainingSentenceQueue = false
+                onQueueFailure?(error, unspokenText)
+                return
             }
         }
 

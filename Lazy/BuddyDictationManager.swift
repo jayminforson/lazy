@@ -261,6 +261,11 @@ private struct BuddyDictationDraftCallbacks {
 @MainActor
 final class BuddyDictationManager: NSObject, ObservableObject {
     private static let defaultFinalTranscriptFallbackDelaySeconds: TimeInterval = 2.4
+    /// Fallback window when the key is released while the provider is still
+    /// connecting (token + websocket + "Begin" can take 1.5–4 s): long enough
+    /// to cover the connect (AssemblyAI's ready timeout is 4 s) plus the
+    /// session's own finalize wait, which is rescheduled once it opens.
+    private static let releasedWhileConnectingFallbackDelaySeconds: TimeInterval = 7.0
     private static let recordedAudioPowerHistoryLength = 44
     private static let recordedAudioPowerHistoryBaselineLevel: CGFloat = 0.02
     private static let recordedAudioPowerHistorySampleIntervalSeconds: TimeInterval = 0.07
@@ -297,6 +302,19 @@ final class BuddyDictationManager: NSObject, ObservableObject {
     var isActivelyRecordingAudio: Bool {
         isRecordingFromMicrophoneButton || isRecordingFromKeyboardShortcut
     }
+
+    /// True once the microphone is live for the current press. From then on
+    /// the utterance is being buffered, so a key release must FINALIZE the
+    /// press instead of cancelling it — even if the transcription provider is
+    /// still connecting. (Cancelling here is what lost every short command
+    /// spoken faster than the 1.5–4 s AssemblyAI connect: brain.log showed
+    /// more voice turns ending in "no transcript arrived" than succeeding.)
+    private(set) var hasStartedCapturingAudio = false
+    /// Bumped by every new press. A start that is still connecting when a
+    /// newer press begins compares against it and backs off, so its late
+    /// success or failure can never install a session into — or tear the
+    /// shared audio engine out from under — the press that replaced it.
+    private var pressGeneration = 0
 
     var isMicrophoneButtonActivelyRecordingAudio: Bool {
         isRecordingFromMicrophoneButton
@@ -507,6 +525,8 @@ final class BuddyDictationManager: NSObject, ObservableObject {
 
         let startRequestIdentifier = UUID()
         pendingStartRequestIdentifier = startRequestIdentifier
+        pressGeneration += 1
+        let thisPressGeneration = pressGeneration
 
         lastErrorMessage = nil
         currentPermissionProblem = nil
@@ -556,7 +576,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         }
 
         do {
-            try await startRecognitionSession()
+            try await startRecognitionSession(pressGeneration: thisPressGeneration)
             guard !Task.isCancelled else {
                 print("🎙️ BuddyDictationManager: start cancelled (shortcut released during session start)")
                 audioEngine.stop()
@@ -565,12 +585,40 @@ final class BuddyDictationManager: NSObject, ObservableObject {
                 resetSessionState()
                 return
             }
+            isPreparingToRecord = false
+            if isFinalizingTranscript {
+                // The key came up while the provider was still connecting.
+                // Everything said so far was buffered and has just been
+                // flushed into the session — finalize it now instead of
+                // dropping the press.
+                BrainLog.line("transcription: key released while the provider was connecting — finalizing the buffered utterance")
+                activeTranscriptionSession?.requestFinalTranscript()
+                scheduleFinalizeFallback(
+                    afterSeconds: activeTranscriptionSession?.finalTranscriptFallbackDelaySeconds
+                        ?? Self.defaultFinalTranscriptFallbackDelaySeconds
+                )
+                return
+            }
             if startSource == .microphoneButton {
                 microphoneButtonRecordingStartedAt = Date()
             }
-            isPreparingToRecord = false
             print("🎙️ BuddyDictationManager: recognition session started")
         } catch {
+            guard pressGeneration == thisPressGeneration else {
+                // Superseded by a newer press while connecting — that press
+                // owns the engine and the session state now; touch nothing.
+                print("🎙️ BuddyDictationManager: superseded start ended (\(error)) — newer press keeps the engine")
+                return
+            }
+            if error is CancellationError || Task.isCancelled {
+                // Interrupted (a new press is taking over) — quiet teardown,
+                // no error chip and no spoken failure line.
+                print("🎙️ BuddyDictationManager: start cancelled while the provider was connecting")
+                audioEngine.stop()
+                audioEngine.inputNode.removeTap(onBus: 0)
+                resetSessionState()
+                return
+            }
             isPreparingToRecord = false
             lastErrorMessage = userFacingErrorMessage(
                 from: error,
@@ -614,13 +662,24 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         isRecordingFromKeyboardShortcut = false
         isFinalizingTranscript = true
 
+        // Released while the provider is still connecting: the buffered audio
+        // is flushed and finalized the moment the session opens (see
+        // startPushToTalk), so the fallback must outlast the connect itself.
         let finalTranscriptFallbackDelaySeconds = activeTranscriptionSession?.finalTranscriptFallbackDelaySeconds
-            ?? Self.defaultFinalTranscriptFallbackDelaySeconds
+            ?? (hasStartedCapturingAudio
+                ? Self.releasedWhileConnectingFallbackDelaySeconds
+                : Self.defaultFinalTranscriptFallbackDelaySeconds)
 
         audioEngine.stop()
         audioEngine.inputNode.removeTap(onBus: 0)
         activeTranscriptionSession?.requestFinalTranscript()
 
+        scheduleFinalizeFallback(afterSeconds: finalTranscriptFallbackDelaySeconds)
+    }
+
+    /// (Re)arms the finalize fallback: if no final transcript arrives in time,
+    /// the press is finished with whatever text exists.
+    private func scheduleFinalizeFallback(afterSeconds delaySeconds: TimeInterval) {
         finalizeFallbackWorkItem?.cancel()
         let shouldSubmitFinalDraftWhenFallbackTriggers = shouldAutomaticallySubmitFinalDraft
         let fallbackWorkItem = DispatchWorkItem { [weak self] in
@@ -632,12 +691,12 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         }
         finalizeFallbackWorkItem = fallbackWorkItem
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + finalTranscriptFallbackDelaySeconds,
+            deadline: .now() + delaySeconds,
             execute: fallbackWorkItem
         )
     }
 
-    private func startRecognitionSession() async throws {
+    private func startRecognitionSession(pressGeneration startingPressGeneration: Int) async throws {
         activeTranscriptionSession?.cancel()
         activeTranscriptionSession = nil
         clearPendingAudioBuffers()
@@ -659,6 +718,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         }
         audioEngine.prepare()
         try audioEngine.start()
+        hasStartedCapturingAudio = true
         LazyLatency.mark("mic-capturing")
 
         // M9.1 — pick the engine per PRESS, not per launch: the network can
@@ -704,6 +764,15 @@ final class BuddyDictationManager: NSObject, ObservableObject {
                 }
             }
         )
+
+        // A newer press (or a cancel) replaced this one while it was still
+        // connecting. Installing this session now would overwrite the newer
+        // press's session (or resurrect a cancelled one).
+        guard pressGeneration == startingPressGeneration,
+              activeSessionIdentifier == sessionIdentifier else {
+            activeTranscriptionSession.cancel()
+            throw CancellationError()
+        }
 
         self.activeTranscriptionSession = activeTranscriptionSession
         flushPendingAudioBuffers(to: activeTranscriptionSession)
@@ -885,6 +954,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
     private func resetSessionState() {
         pendingStartRequestIdentifier = UUID()
         activeTranscriptionSession = nil
+        hasStartedCapturingAudio = false
         // Invalidate any in-flight transcript/error callbacks from the session
         // that is being torn down.
         activeSessionIdentifier = UUID()

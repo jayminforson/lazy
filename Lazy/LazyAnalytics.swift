@@ -113,7 +113,7 @@ enum LazyAnalytics {
     // MARK: - Agent Runs (computer-use)
 
     /// A [AGENT:...] computer-use run started (file/shell work via the
-    /// OpenCode agent's tools in a dedicated session).
+    /// Claude tool loop as a background agent).
     static func trackAgentRunStarted(source: String) {
         PostHogSDK.shared.capture("agent_run_started", properties: [
             "source": source

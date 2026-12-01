@@ -36,11 +36,26 @@ struct ChatView: View {
             minHeight: embeddedInNotchSheet ? 300 : 420
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(embeddedInNotchSheet ? Color.clear : DS.Colors.background)
+        .background(
+            Group {
+                if embeddedInNotchSheet {
+                    Color.clear
+                } else {
+                    ZStack {
+                        ClickyTheme.surface
+                        DotGridBackground()
+                    }
+                }
+            }
+        )
         .onAppear {
             if embeddedInNotchSheet {
                 isMessageInputFocused = true
             }
+            consumeComposerDraftRequest()
+        }
+        .onChange(of: companionManager.composerDraftRequest) {
+            consumeComposerDraftRequest()
         }
         .onReceive(NotificationCenter.default.publisher(for: .clickyNotchSheetDidOpen)) { _ in
             if embeddedInNotchSheet {
@@ -54,14 +69,18 @@ struct ChatView: View {
     private var transcriptScrollView: some View {
         ScrollViewReader { scrollViewProxy in
             ScrollView {
-                LazyVStack(spacing: 10) {
+                LazyVStack(spacing: 8) {
                     if companionManager.chatMessages.isEmpty && !companionManager.chatIsResponding {
                         emptyTranscriptState
                             .padding(.top, 40)
                     }
 
-                    ForEach(companionManager.chatMessages) { message in
-                        chatBubbleView(for: message)
+                    ForEach(Array(companionManager.chatMessages.enumerated()), id: \.element.id) { messageIndex, message in
+                        if Self.startsNewTimeGroup(at: messageIndex, in: companionManager.chatMessages) {
+                            ChatDayDivider(text: ChatDayDivider.label(for: message.sentAt))
+                                .padding(.top, messageIndex == 0 ? 0 : 6)
+                        }
+                        ChatBubble(text: message.text, isUser: message.role == .user)
                             .id(message.id)
                     }
 
@@ -99,107 +118,37 @@ struct ChatView: View {
 
     private var emptyTranscriptState: some View {
         VStack(spacing: 6) {
-            Text("no messages yet")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundColor(DS.Colors.textSecondary)
-            Text("type a message below — lazy can see your screen")
+            Text("what can I help with?")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(ClickyTheme.notchTextPrimary)
+            Text("type below, or hold control + option and just talk — I can see your screen")
                 .font(.system(size: 11))
-                .foregroundColor(DS.Colors.textTertiary)
+                .foregroundColor(ClickyTheme.notchTextTertiary)
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
+        .padding(.horizontal, 24)
     }
 
-    @ViewBuilder
-    private func chatBubbleView(for message: CompanionManager.ChatMessage) -> some View {
-        switch message.role {
-        case .user:
-            HStack {
-                Spacer(minLength: 40)
-                messageBubbleText(message.text)
-                    .foregroundColor(DS.Colors.textOnAccent)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: DS.CornerRadius.large, style: .continuous)
-                            .fill(DS.Colors.helpChatUserBubble)
-                    )
-            }
-        case .assistant:
-            HStack {
-                messageBubbleText(message.text)
-                    .foregroundColor(DS.Colors.textPrimary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: DS.CornerRadius.large, style: .continuous)
-                            .fill(DS.Colors.surface1)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: DS.CornerRadius.large, style: .continuous)
-                                    .stroke(DS.Colors.borderSubtle.opacity(0.6), lineWidth: 0.5)
-                            )
-                    )
-                Spacer(minLength: 40)
-            }
-        }
-    }
-
-    private func messageBubbleText(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 13))
-            .lineSpacing(3)
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: 280, alignment: .leading)
+    /// A "Today 9:04 AM" divider opens the transcript and any message that
+    /// arrives 30+ minutes after the one before it.
+    private static func startsNewTimeGroup(at index: Int, in messages: [CompanionManager.ChatMessage]) -> Bool {
+        guard index > 0 else { return true }
+        return messages[index].sentAt.timeIntervalSince(messages[index - 1].sentAt) > 30 * 60
     }
 
     /// Live-updating assistant bubble shown while a typed reply streams in.
     /// Shows typing dots until the first text delta arrives.
+    @ViewBuilder
     private var streamingAssistantBubble: some View {
-        HStack {
+        Group {
             if companionManager.chatStreamingReplyText.isEmpty {
-                typingDotsIndicator
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .background(
-                        RoundedRectangle(cornerRadius: DS.CornerRadius.large, style: .continuous)
-                            .fill(DS.Colors.surface1)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: DS.CornerRadius.large, style: .continuous)
-                                    .stroke(DS.Colors.borderSubtle.opacity(0.6), lineWidth: 0.5)
-                            )
-                    )
+                TypingBubble()
             } else {
-                messageBubbleText(companionManager.chatStreamingReplyText)
-                    .foregroundColor(DS.Colors.textPrimary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: DS.CornerRadius.large, style: .continuous)
-                            .fill(DS.Colors.surface1)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: DS.CornerRadius.large, style: .continuous)
-                                    .stroke(DS.Colors.borderSubtle.opacity(0.6), lineWidth: 0.5)
-                            )
-                    )
+                ChatBubble(text: companionManager.chatStreamingReplyText, isUser: false)
             }
-            Spacer(minLength: 40)
         }
         .transition(.opacity)
-    }
-
-    private var typingDotsIndicator: some View {
-        TimelineView(.periodic(from: .now, by: 0.35)) { timelineContext in
-            let animationPhase = Int(timelineContext.date.timeIntervalSinceReferenceDate / 0.35) % 4
-            HStack(spacing: 4) {
-                ForEach(0..<3, id: \.self) { dotIndex in
-                    Circle()
-                        .fill(DS.Colors.textTertiary)
-                        .frame(width: 5, height: 5)
-                        .opacity(animationPhase == dotIndex + 1 ? 1.0 : 0.35)
-                }
-            }
-        }
     }
 
     // MARK: - Input
@@ -214,64 +163,28 @@ struct ChatView: View {
                 attachmentChipsRow
             }
 
-            HStack(spacing: 8) {
-                Button(action: {
-                    presentFileAttachmentPicker()
-                }) {
-                    Image(systemName: "plus.circle")
-                        .font(.system(size: 20))
-                        .foregroundColor(DS.Colors.textTertiary)
-                }
-                .buttonStyle(.plain)
-                .pointerCursor()
-                .help("Attach files — images, text, or code")
-
-                TextField("Message Lazy...", text: $draftMessageText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13))
-                    .foregroundColor(DS.Colors.textPrimary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(
-                        RoundedRectangle(cornerRadius: DS.CornerRadius.medium, style: .continuous)
-                            .fill(Color.white.opacity(0.08))
+            if companionManager.isAgentRunActive {
+                HStack {
+                    Spacer()
+                    ClickyPillButton(
+                        title: "Stop agents",
+                        systemImage: "stop.fill",
+                        style: .darkSecondary,
+                        action: { companionManager.cancelActiveAgentRun() }
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: DS.CornerRadius.medium, style: .continuous)
-                            .stroke(DS.Colors.borderSubtle, lineWidth: 0.5)
-                    )
-                    .onSubmit {
-                        sendDraftMessage()
-                    }
-                    .focused($isMessageInputFocused)
-
-                if companionManager.isAgentRunActive {
-                    Button(action: {
-                        companionManager.cancelActiveAgentRun()
-                    }) {
-                        Text("Stop")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Capsule().fill(Color.red.opacity(0.85)))
-                    }
-                    .buttonStyle(.plain)
                     .pointerCursor()
-                    .help("Stop the running agent task")
+                    .help("Stop every running agent task")
                 }
-
-                Button(action: {
-                    sendDraftMessage()
-                }) {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 22))
-                        .foregroundColor(canSendDraftMessage ? DS.Colors.blue400 : DS.Colors.textTertiary.opacity(0.5))
-                }
-                .buttonStyle(.plain)
-                .disabled(!canSendDraftMessage)
-                .pointerCursor()
             }
+
+            ChatComposerBar(
+                dictationManager: companionManager.buddyDictationManager,
+                draftText: $draftMessageText,
+                canSend: canSendDraftMessage,
+                focus: $isMessageInputFocused,
+                onAttach: { presentFileAttachmentPicker() },
+                onSend: { sendDraftMessage() }
+            )
         }
     }
 
@@ -283,11 +196,11 @@ struct ChatView: View {
                     HStack(spacing: 5) {
                         Image(systemName: fileAttachment.isImage ? "photo" : "doc.text")
                             .font(.system(size: 10))
-                            .foregroundColor(DS.Colors.textTertiary)
+                            .foregroundColor(ClickyTheme.notchTextTertiary)
 
                         Text(fileAttachment.displayName)
                             .font(.system(size: 11))
-                            .foregroundColor(DS.Colors.textSecondary)
+                            .foregroundColor(ClickyTheme.notchTextSecondary)
                             .lineLimit(1)
 
                         Button(action: {
@@ -302,7 +215,7 @@ struct ChatView: View {
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
-                    .background(Capsule().fill(Color.white.opacity(0.08)))
+                    .background(Capsule().fill(HomeTheme.fill(0.08)))
                     .overlay(
                         Capsule().stroke(DS.Colors.borderSubtle, lineWidth: 0.5)
                     )
@@ -333,11 +246,11 @@ struct ChatView: View {
                         }) {
                             Text(userSkill.name)
                                 .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(DS.Colors.blue400)
-                                .padding(.horizontal, 8)
+                                .foregroundColor(ClickyTheme.accentBlue)
+                                .padding(.horizontal, 10)
                                 .padding(.vertical, 4)
                                 .background(
-                                    Capsule().fill(DS.Colors.blue400.opacity(0.12))
+                                    Capsule().fill(ClickyTheme.accentBlue.opacity(0.16))
                                 )
                         }
                         .buttonStyle(.plain)
@@ -371,6 +284,14 @@ struct ChatView: View {
         isMessageInputFocused = true
     }
 
+    /// UI3 — "Adjust" on a task card pre-fills the composer.
+    private func consumeComposerDraftRequest() {
+        guard let requestedDraft = companionManager.composerDraftRequest else { return }
+        companionManager.composerDraftRequest = nil
+        draftMessageText = requestedDraft
+        isMessageInputFocused = true
+    }
+
     private var canSendDraftMessage: Bool {
         !draftMessageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -401,6 +322,48 @@ struct ChatView: View {
             withAnimation(.easeOut(duration: 0.15)) {
                 scrollViewProxy.scrollTo(lastMessageID, anchor: .bottom)
             }
+        }
+    }
+}
+
+/// The chat composer with live dictation: the mic button starts the
+/// existing push-to-dictate engine in toggle mode and streams the words into
+/// the draft; tapping it again stops. Its own view so only the composer
+/// re-renders while the dictation state changes.
+private struct ChatComposerBar: View {
+    @ObservedObject var dictationManager: BuddyDictationManager
+    @Binding var draftText: String
+    let canSend: Bool
+    var focus: FocusState<Bool>.Binding
+    let onAttach: () -> Void
+    let onSend: () -> Void
+
+    var body: some View {
+        ClickyComposer(
+            text: $draftText,
+            placeholder: "Ask Clicky anything",
+            isListening: dictationManager.isRecordingFromMicrophoneButton,
+            canSend: canSend,
+            focus: focus,
+            onMic: toggleDictation,
+            onAttach: onAttach,
+            onSend: onSend
+        )
+        .pointerCursor()
+    }
+
+    private func toggleDictation() {
+        if dictationManager.isRecordingFromMicrophoneButton {
+            dictationManager.stopPersistentDictationFromMicrophoneButton()
+            return
+        }
+        let draftBinding = $draftText
+        Task {
+            await dictationManager.startPersistentDictationFromMicrophoneButton(
+                currentDraftText: draftBinding.wrappedValue,
+                updateDraftText: { updatedDraft in draftBinding.wrappedValue = updatedDraft },
+                submitDraftText: { _ in }
+            )
         }
     }
 }

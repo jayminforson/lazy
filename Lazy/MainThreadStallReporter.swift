@@ -186,13 +186,27 @@ enum MainThreadStallReporter {
                 if !hasReportedStall {
                     hasReportedStall = true
                     let seconds = String(format: "%.1f", gap)
-                    BrainLog.line("🛑 STALL: main thread unanswered for \(seconds)s — dumping its stack (also on stderr)")
-                    print("🛑 STALL: main thread unanswered for \(seconds)s — main-thread stack dump follows")
-                    // M9.3 A2 — snapshot the machine FIRST (this thread is
-                    // alive even though main is wedged), then signal. The
-                    // handler only writes what is already formatted here.
-                    captureStallContext()
-                    signalMainThreadForDump()
+                    if let sinceWake = secondsSinceLastSystemWake(), sinceWake < wakeGraceSeconds {
+                        // C9 — a gap that spans a sleep → wake (dark wakes
+                        // included) is the machine pausing every process,
+                        // not our main thread being stuck. Note it and move on.
+                        BrainLog.line("⏸ beat gap of \(seconds)s right after a system wake (\(Int(sinceWake))s ago) — not a stall, no dump")
+                    } else if isDebuggerAttached() {
+                        // C9 — NEVER signal under a debugger: LLDB stops the
+                        // whole process on SIGUSR2, so the dump itself froze
+                        // the app (beachball) until Xcode was stopped —
+                        // 2026-11-27 05:53 → 09:17. The STALL line stays; the
+                        // debugger's own pause button gives the stack.
+                        BrainLog.line("🛑 STALL: main thread unanswered for \(seconds)s — debugger attached, stack dump skipped (it would pause the whole app)")
+                    } else {
+                        BrainLog.line("🛑 STALL: main thread unanswered for \(seconds)s — dumping its stack (also on stderr)")
+                        print("🛑 STALL: main thread unanswered for \(seconds)s — main-thread stack dump follows")
+                        // M9.3 A2 — snapshot the machine FIRST (this thread is
+                        // alive even though main is wedged), then signal. The
+                        // handler only writes what is already formatted here.
+                        captureStallContext()
+                        signalMainThreadForDump()
+                    }
                 }
             } else if hasReportedStall {
                 hasReportedStall = false  // recovered — re-arm for the next episode
@@ -202,6 +216,32 @@ enum MainThreadStallReporter {
 
     nonisolated private static func noteBeatOnMainThread() {
         lastBeatUptime = ProcessInfo.processInfo.systemUptime
+    }
+
+    /// C9 — gaps this soon after a wake are the system's doing, not ours.
+    nonisolated private static let wakeGraceSeconds: TimeInterval = 30
+
+    /// C9 — true while a debugger (Xcode's LLDB) is attached: the kernel
+    /// sets P_TRACED on the process. Checked per stall, since a debugger
+    /// can attach at any time.
+    nonisolated private static func isDebuggerAttached() -> Bool {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0 else { return false }
+        return (info.kp_proc.p_flag & P_TRACED) != 0
+    }
+
+    /// C9 — wall-clock seconds since the kernel last woke the machine
+    /// (`kern.waketime`, dark wakes included); nil when unreadable.
+    nonisolated private static func secondsSinceLastSystemWake() -> TimeInterval? {
+        var wake = timeval()
+        var size = MemoryLayout<timeval>.stride
+        guard sysctlbyname("kern.waketime", &wake, &size, nil, 0) == 0, wake.tv_sec > 0 else { return nil }
+        var now = timeval()
+        gettimeofday(&now, nil)
+        let seconds = Double(now.tv_sec - wake.tv_sec) + Double(now.tv_usec - wake.tv_usec) / 1_000_000
+        return seconds >= 0 ? seconds : nil
     }
 
     nonisolated private static func signalMainThreadForDump() {

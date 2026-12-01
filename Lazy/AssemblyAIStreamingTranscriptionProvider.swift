@@ -209,12 +209,22 @@ private final class AssemblyAIStreamingTranscriptionSession: NSObject, BuddyStre
     /// bounded by key release, so a long silence-detection wait just adds
     /// latency — 0.6s catches the normal reply without stalling the pipeline.
     private static let explicitFinalTranscriptGracePeriodSeconds = 0.6
+    /// When the grace period ends with NO text yet, keep waiting in short
+    /// steps up to this total. This is the burst case: audio buffered while
+    /// the socket connected is flushed in one go at key-up, so the server is
+    /// still transcribing seconds of speech when 0.6 s runs out — delivering
+    /// the empty string there was the "sent N bytes … no transcript" failure.
+    /// A reply with text still lands at 0.6 s; only an empty one waits.
+    private static let maximumEmptyTranscriptWaitSeconds = 3.0
+    private static let emptyTranscriptRecheckSeconds = 0.25
     /// How long to wait for AssemblyAI's initial "Begin" before failing the
     /// connect (previously unbounded — a silent websocket wedged dictation
     /// until app restart).
     private static let readyTimeoutSeconds: TimeInterval = 4
 
-    let finalTranscriptFallbackDelaySeconds: TimeInterval = 2.8
+    /// The dictation manager's outer fallback — must outlast the empty-text
+    /// wait above, or it would cut that wait short.
+    let finalTranscriptFallbackDelaySeconds: TimeInterval = 3.6
 
     private let apiKey: String?
     private let temporaryToken: String?
@@ -487,20 +497,37 @@ private final class AssemblyAIStreamingTranscriptionSession: NSObject, BuddyStre
         return transcriptSegments.joined(separator: " ")
     }
 
-    private func scheduleExplicitFinalTranscriptDeadline() {
+    /// Runs on `stateQueue`. First check after the grace period; while the
+    /// transcript is still empty, re-check every 0.25 s until the empty-text
+    /// cap, then deliver whatever exists (possibly empty — the caller reports
+    /// that honestly).
+    private func scheduleExplicitFinalTranscriptDeadline(
+        afterSeconds delaySeconds: TimeInterval = AssemblyAIStreamingTranscriptionSession.explicitFinalTranscriptGracePeriodSeconds,
+        elapsedSeconds: TimeInterval = 0
+    ) {
         explicitFinalTranscriptDeadlineWorkItem?.cancel()
 
+        let checkElapsedSeconds = elapsedSeconds + delaySeconds
         let deadlineWorkItem = DispatchWorkItem { [weak self] in
             self?.stateQueue.async {
-                guard let self else { return }
-                self.deliverFinalTranscriptIfNeeded(self.bestAvailableTranscriptText())
+                guard let self, !self.hasDeliveredFinalTranscript else { return }
+                let transcriptText = self.bestAvailableTranscriptText()
+                if transcriptText.isEmpty,
+                   checkElapsedSeconds < Self.maximumEmptyTranscriptWaitSeconds {
+                    self.scheduleExplicitFinalTranscriptDeadline(
+                        afterSeconds: Self.emptyTranscriptRecheckSeconds,
+                        elapsedSeconds: checkElapsedSeconds
+                    )
+                    return
+                }
+                self.deliverFinalTranscriptIfNeeded(transcriptText)
             }
         }
 
         explicitFinalTranscriptDeadlineWorkItem = deadlineWorkItem
 
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + Self.explicitFinalTranscriptGracePeriodSeconds,
+            deadline: .now() + delaySeconds,
             execute: deadlineWorkItem
         )
     }

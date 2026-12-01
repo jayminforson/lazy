@@ -679,6 +679,43 @@ final class MailStore {
         return rows
     }
 
+    /// Mail cards live on the board for one week (user decision): an open or
+    /// snoozed mail card whose email arrived more than `days` ago is flipped to
+    /// state 'expired' — off the board, never fired, while its dedupe key keeps
+    /// a resync from posting it again. A card whose meeting falls within the
+    /// next `days` days stays so its reminder still fires (then it leaves the
+    /// board as 'fired'); meetings further out don't hold a card — the date
+    /// reader pushes already-past dates into next year, which would otherwise
+    /// pin a card for months. Cards from before schema v4 (no
+    /// received_at) age from when they were created. Only mail cards — todos
+    /// and reminders the user wrote themselves are never cleared.
+    @discardableResult
+    func expireOldMailCards(olderThanDays days: Int, now: Date = Date()) -> Int {
+        guard let cutoff = Calendar.current.date(byAdding: .day, value: -days, to: now),
+              let horizon = Calendar.current.date(byAdding: .day, value: days, to: now),
+              let statement = prepare("""
+              UPDATE reminder SET state = 'expired', updated_at = datetime('now')
+              WHERE state IN ('open', 'snoozed')
+                AND dedupe_key LIKE 'mail:%'
+                AND julianday(COALESCE(received_at, created_at)) < julianday(?1)
+                AND (due_at IS NULL
+                     OR julianday(due_at) <= julianday(?2)
+                     OR julianday(due_at) > julianday(?3));
+              """)
+        else { return 0 }
+        defer { sqlite3_finalize(statement) }
+        bind(Self.isoFormatter.string(from: cutoff), to: statement, at: 1)
+        bind(Self.isoFormatter.string(from: now), to: statement, at: 2)
+        bind(Self.isoFormatter.string(from: horizon), to: statement, at: 3)
+        guard sqlite3_step(statement) == SQLITE_DONE else { return 0 }
+        let cleared = Int(sqlite3_changes(db))
+        if cleared > 0 {
+            BrainLog.line("board: cleared \(cleared) mail card(s) older than \(days) days")
+            postBoardChanged()
+        }
+        return cleared
+    }
+
     func setTodoState(_ state: String, id: Int64) {
         exec("""
         UPDATE todo SET state = '\(state)', updated_at = datetime('now'),
@@ -883,6 +920,41 @@ final class MailStore {
         let isUrgent: Bool
         let isTimeSensitive: Bool
         let summary: String?
+    }
+
+    /// S1 — up to `limit` messages whose sender, subject OR body contains
+    /// the query, newest first (the chat brain's search_mail tool).
+    func searchMessages(matching query: String, limit: Int) -> [MailStoreMessage] {
+        let cleaned = query
+            .replacingOccurrences(of: "%", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty,
+              let statement = prepare("""
+              SELECT provider, provider_id, sender_name, sender_email, subject, body, received_at
+              FROM message
+              WHERE sender_name LIKE ?1 OR sender_email LIKE ?1 OR subject LIKE ?1 OR body LIKE ?1
+              ORDER BY received_at DESC LIMIT ?2;
+              """)
+        else { return [] }
+        defer { sqlite3_finalize(statement) }
+        bind("%\(cleaned)%", to: statement, at: 1)
+        sqlite3_bind_int64(statement, 2, Int64(limit))
+        var results: [MailStoreMessage] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let provider = textColumn(statement, 0).flatMap(MailProvider.init(rawValue:)) else { continue }
+            results.append(MailStoreMessage(
+                provider: provider,
+                providerID: textColumn(statement, 1) ?? "",
+                threadID: nil,
+                senderName: textColumn(statement, 2),
+                senderEmail: textColumn(statement, 3),
+                subject: textColumn(statement, 4) ?? "",
+                body: textColumn(statement, 5) ?? "",
+                receivedAt: dateColumn(statement, 6) ?? Date()
+            ))
+        }
+        return results
     }
 
     func recentDigestRows(sinceHours: Int, limit: Int) -> [MailDigestRow] {

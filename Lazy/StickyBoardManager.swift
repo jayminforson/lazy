@@ -154,19 +154,10 @@ final class StickyBoardManager: ObservableObject {
 
     // MARK: Font
 
-    private static var didRegisterFont = false
-
+    /// The bundled Patrick Hand font is registered once per process by the
+    /// shared UI kit (also used by the hanging cards' ink notes).
     static func registerHandwritingFontIfNeeded() {
-        guard !didRegisterFont else { return }
-        didRegisterFont = true
-        guard let url = Bundle.main.url(forResource: "PatrickHand-Regular", withExtension: "ttf") else {
-            print("🗒 StickyBoard: Patrick Hand missing from bundle — system font fallback")
-            return
-        }
-        var error: Unmanaged<CFError>?
-        if !CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error) {
-            print("🗒 StickyBoard: font registration failed — system font fallback")
-        }
+        ClickyTheme.registerInkFontIfNeeded()
     }
 
     static var handFont: Font {

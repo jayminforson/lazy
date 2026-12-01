@@ -12,5 +12,17 @@
 	<string>Lazy needs screen recording access to see your screen and help you.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Lazy uses speech recognition to transcribe your voice when you talk to it</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Lazy reads your calendar to answer questions like "what's on today?" and adds events when you ask.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>Lazy reads your calendar to answer questions like "what's on today?" and adds events when you ask.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Lazy reads your Reminders lists and adds reminders when you ask.</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>Lazy reads your Reminders lists and adds reminders when you ask.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Lazy looks up phone numbers, emails and birthdays when you ask about someone.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Lazy controls Notes, Music and Spotify when you ask it to.</string>
 </dict>
 </plist>

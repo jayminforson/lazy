@@ -33,6 +33,8 @@ extension CompanionManager {
         case brightnessSet(percent: Int)
         case screenshot
         case mediaPlay
+        /// Play a specific song / artist / album / playlist by name.
+        case playMedia(query: String)
         case mediaPause
         case mediaNext
         case mediaPrevious
@@ -43,6 +45,16 @@ extension CompanionManager {
         case emptyTrash
         case quitAllApps
         case openURL(String)
+        // C10 — local connectors (Calendar / Reminders / Notes).
+        case addCalendarEvent(title: String, start: Date, minutes: Int, allDay: Bool)
+        /// C11 — explicitly Google Calendar ([TASK:gcal …]).
+        case addGoogleCalendarEvent(title: String, start: Date, minutes: Int, allDay: Bool)
+        case addReminder(title: String, due: Date?)
+        case addNote(title: String, body: String)
+        /// S2 — iMessage/SMS; always confirmed at the risk gate first.
+        case sendMessage(recipient: String, text: String)
+        /// S3 — WhatsApp; always confirmed at the risk gate first.
+        case sendWhatsApp(recipient: String, text: String)
     }
 
     /// Parses a [TASK:open Spotify]-style action tag anywhere in the model's
@@ -82,6 +94,11 @@ extension CompanionManager {
         case "screenshot":
             return .screenshot
         case "play", "resume":
+            // [TASK:play <what>] names something to start; bare [TASK:play]
+            // resumes whatever is loaded.
+            if actionName == "play", !actionArgument.isEmpty {
+                return .playMedia(query: actionArgument)
+            }
             return .mediaPlay
         case "pause", "stop":
             return .mediaPause
@@ -111,9 +128,52 @@ extension CompanionManager {
             return .emptyTrash
         case "quitall", "quitallapps", "closeall":
             return .quitAllApps
+        case "event", "calendar", "gcal", "googlecalendar":
+            // [TASK:event <title> | <yyyy-MM-dd HH:mm or yyyy-MM-dd> | <minutes>]
+            // [TASK:gcal …] = same fields, always Google Calendar (C11).
+            let parts = Self.tagFields(actionArgument)
+            guard parts.count >= 2, !parts[0].isEmpty,
+                  let start = LocalConnectors.parseTagDate(parts[1]) else { return nil }
+            let minutes = parts.count >= 3 ? (Int(parts[2].filter(\.isNumber)) ?? 60) : 60
+            if actionName == "gcal" || actionName == "googlecalendar" {
+                return .addGoogleCalendarEvent(title: parts[0], start: start.date, minutes: minutes, allDay: start.allDay)
+            }
+            return .addCalendarEvent(title: parts[0], start: start.date, minutes: minutes, allDay: start.allDay)
+        case "reminder", "reminders":
+            // [TASK:reminder <title> | <yyyy-MM-dd HH:mm>] — due is optional.
+            let parts = Self.tagFields(actionArgument)
+            guard let title = parts.first, !title.isEmpty else { return nil }
+            let due = parts.count >= 2 ? LocalConnectors.parseTagDate(parts[1])?.date : nil
+            return .addReminder(title: title, due: due)
+        case "whatsapp", "wa":
+            // [TASK:whatsapp <name or number> | <exact message text>]
+            let parts = Self.tagFields(actionArgument)
+            guard parts.count >= 2, !parts[0].isEmpty else { return nil }
+            let text = parts.dropFirst().joined(separator: " | ")
+            guard !text.isEmpty else { return nil }
+            return .sendWhatsApp(recipient: parts[0], text: text)
+        case "imessage", "sms", "text":
+            // [TASK:imessage <name or number> | <exact message text>]
+            let parts = Self.tagFields(actionArgument)
+            guard parts.count >= 2, !parts[0].isEmpty else { return nil }
+            let text = parts.dropFirst().joined(separator: " | ")
+            guard !text.isEmpty else { return nil }
+            return .sendMessage(recipient: parts[0], text: text)
+        case "note", "notes":
+            // [TASK:note <title> | <body>]
+            let parts = Self.tagFields(actionArgument)
+            guard let title = parts.first, !title.isEmpty else { return nil }
+            let body = parts.dropFirst().joined(separator: " | ")
+            return .addNote(title: title, body: body)
         default:
             return nil
         }
+    }
+
+    /// Splits a "a | b | c" tag argument into trimmed fields.
+    static func tagFields(_ argument: String) -> [String] {
+        argument.split(separator: "|", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
     }
 
     /// Shape check for [TASK:open …] / pre-route arguments that should open
@@ -146,7 +206,7 @@ extension CompanionManager {
 
     /// Parses a [AGENT: ...] computer-use run tag from the model's reply —
     /// the one-line plan for multi-step file/shell work that the app then
-    /// executes with the OpenCode agent's tools in a dedicated run.
+    /// executes with the Claude tool loop as a background agent.
     /// Returns nil when no tag is present.
     static func parseAgentRunTag(from responseText: String) -> String? {
         let pattern = #"\[AGENT:([^\]]+)\]"#
@@ -297,6 +357,15 @@ extension CompanionManager {
         if instantMediaPausePhrases.contains(normalizedText) { return .mediaPause }
         if instantMediaNextPhrases.contains(normalizedText) { return .mediaNext }
         if instantMediaPreviousPhrases.contains(normalizedText) { return .mediaPrevious }
+        // "play <something> on spotify" names its target app, so it can't be
+        // mistaken for a game or a video — answer it without the brain.
+        if normalizedText.hasPrefix("play ") {
+            for appSuffix in [" on spotify", " in spotify", " from spotify"] where normalizedText.hasSuffix(appSuffix) {
+                let query = String(normalizedText.dropFirst("play ".count).dropLast(appSuffix.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !query.isEmpty { return .playMedia(query: query) }
+            }
+        }
         if instantDarkModeOnPhrases.contains(normalizedText) { return .setDarkMode(enabled: true) }
         if instantDarkModeOffPhrases.contains(normalizedText) { return .setDarkMode(enabled: false) }
         if instantDarkModeTogglePhrases.contains(normalizedText) { return .setDarkMode(enabled: nil) }
@@ -563,11 +632,37 @@ extension CompanionManager {
         case .screenshot:
             return await executeScreenshotAction()
 
+        case .playMedia(let query):
+            return await executePlayMediaAction(query: query)
+
         case .mediaPlay, .mediaPause, .mediaNext, .mediaPrevious:
             return await executeMediaAction(actionTask)
 
         case .setDarkMode, .wifi, .lockScreen, .sleepDisplay, .emptyTrash, .quitAllApps, .openURL:
             return await executeSystemControlAction(actionTask)
+
+        case .addCalendarEvent(let title, let start, let minutes, let allDay):
+            // The Mac's Calendar when connected; otherwise Google Calendar
+            // if that's connected (C11); otherwise the "connect it" line.
+            if !LocalConnectors.isConnected(.calendar), GoogleWorkspace.isConnected {
+                return await GoogleWorkspace.addCalendarEvent(title: title, start: start, minutes: minutes, allDay: allDay)
+            }
+            return await LocalConnectors.addCalendarEvent(title: title, start: start, minutes: minutes, allDay: allDay)
+
+        case .addGoogleCalendarEvent(let title, let start, let minutes, let allDay):
+            return await GoogleWorkspace.addCalendarEvent(title: title, start: start, minutes: minutes, allDay: allDay)
+
+        case .addReminder(let title, let due):
+            return await LocalConnectors.addReminder(title: title, due: due)
+
+        case .addNote(let title, let body):
+            return await LocalConnectors.addNote(title: title, body: body)
+
+        case .sendMessage(let recipient, let text):
+            return await MessagesConnector.send(text: text, to: recipient)
+
+        case .sendWhatsApp(let recipient, let text):
+            return await WhatsAppConnector.send(text: text, to: recipient)
         }
     }
 
@@ -577,6 +672,15 @@ extension CompanionManager {
     /// the first running candidate so a stopped app still starts.
     private func executeMediaAction(_ actionTask: ActionTask) async -> String {
         guard let mediaTargetName = await resolveMediaTargetAppName() else {
+            // "play" with no player open: start the user's music app instead
+            // of refusing — pausing/skipping with nothing running stays a no.
+            if case .mediaPlay = actionTask, let musicAppName = Self.installedMusicAppName() {
+                guard await launchAndWaitForApp(named: musicAppName) else {
+                    return "Couldn't open \(musicAppName)"
+                }
+                _ = await runAppleScript("tell application \"\(musicAppName)\" to play")
+                return "Done playing in \(musicAppName)"
+            }
             print("⚠️ Task media failed: no music app running")
             return "Couldn't do that — no music app is running"
         }
@@ -604,6 +708,121 @@ extension CompanionManager {
         }
         print("✅ Task: \(mediaTargetName) \(appleScriptCommand)")
         return outcomeLine
+    }
+
+    /// Spotify when installed, else Apple Music (always present on macOS).
+    private static func installedMusicAppName() -> String? {
+        if resolveApplicationURL(named: "Spotify") != nil { return "Spotify" }
+        if resolveApplicationURL(named: "Music") != nil { return "Music" }
+        return nil
+    }
+
+    /// Opens an app (if needed) and waits until it is running and answers
+    /// AppleScript — a freshly launched player ignores `play` for a moment.
+    private func launchAndWaitForApp(named appName: String) async -> Bool {
+        let isRunning = {
+            NSWorkspace.shared.runningApplications.contains {
+                $0.localizedName?.caseInsensitiveCompare(appName) == .orderedSame
+            }
+        }
+        if isRunning() { return true }
+        guard let applicationURL = Self.resolveApplicationURL(named: appName) else { return false }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        guard (try? await NSWorkspace.shared.openApplication(at: applicationURL, configuration: configuration)) != nil else {
+            return false
+        }
+        for _ in 0..<20 {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            if isRunning(), await runAppleScript("tell application \"\(appName)\" to player state as text") != nil {
+                // A beat more so the player finishes loading its session.
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                return true
+            }
+        }
+        return isRunning()
+    }
+
+    /// Plays a named song / artist / album / playlist.
+    ///
+    /// Spotify: the desktop app's AppleScript `play track "<spotify URI>"`
+    /// starts any track/album/playlist/artist URI directly, so the only work
+    /// is finding the URI — one keyless web search restricted to
+    /// open.spotify.com (no Spotify Web API key, no account). Before this the
+    /// brain sent "play X" to a GUI run that clicked through Spotify's search
+    /// for 17–19 tool calls and never finished. When no link turns up, the
+    /// search page opens so the user is one click away, and the line says so.
+    /// Apple Music (no Spotify installed): plays a matching track from the
+    /// user's library — the only thing Music's AppleScript can start.
+    private func executePlayMediaAction(query: String) async -> String {
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty else { return await executeMediaAction(.mediaPlay) }
+        guard let musicAppName = Self.installedMusicAppName() else {
+            return "Couldn't find a music app to play that"
+        }
+        let escapedQuery = trimmedQuery
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+
+        if musicAppName == "Music" {
+            guard await launchAndWaitForApp(named: "Music") else { return "Couldn't open Music" }
+            let script = """
+            tell application "Music"
+                set matches to (every track of library playlist 1 whose name contains "\(escapedQuery)" or artist contains "\(escapedQuery)")
+                if (count of matches) is 0 then return "none"
+                play item 1 of matches
+                return "ok"
+            end tell
+            """
+            let result = await runAppleScript(script)
+            if result == "ok" { return "Now playing \(trimmedQuery) in Music" }
+            return "Couldn't find \(trimmedQuery) in your Music library"
+        }
+
+        async let launched = launchAndWaitForApp(named: "Spotify")
+        let spotifyURI = await Self.findSpotifyURI(for: trimmedQuery)
+        guard await launched else { return "Couldn't open Spotify" }
+
+        if let spotifyURI {
+            BrainLog.line("task: play \"\(trimmedQuery.prefix(60))\" → \(spotifyURI)")
+            guard await runAppleScript("tell application \"Spotify\" to play track \"\(spotifyURI)\"") != nil else {
+                return "Couldn't start that in Spotify"
+            }
+            return "Now playing \(trimmedQuery) on Spotify"
+        }
+
+        BrainLog.line("task: play \"\(trimmedQuery.prefix(60))\" — no Spotify link found, opening search")
+        let searchURI = "spotify:search:" + (trimmedQuery.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? trimmedQuery)
+        _ = await Self.runCommand("/usr/bin/open", arguments: [searchURI], timeoutSeconds: 5)
+        return "I opened Spotify's search for \(trimmedQuery) — I couldn't find the exact track to start it"
+    }
+
+    /// First open.spotify.com track/album/playlist/artist link a keyless web
+    /// search returns for the query, as a `spotify:<kind>:<id>` URI. Tracks
+    /// win over other kinds so "play <song>" starts the song itself.
+    private static func findSpotifyURI(for query: String) async -> String? {
+        guard let results = await WebSearch.search("\(query) site:open.spotify.com") else { return nil }
+        guard let linkRegex = try? NSRegularExpression(
+            pattern: #"open\.spotify\.com/(?:intl-[a-z-]+/)?(track|album|playlist|artist)/([A-Za-z0-9]{22})"#
+        ) else { return nil }
+        var firstURIByKind: [String: String] = [:]
+        for result in results {
+            for field in [result.url, result.title, result.snippet] {
+                let range = NSRange(field.startIndex..., in: field)
+                for match in linkRegex.matches(in: field, range: range) {
+                    guard let kindRange = Range(match.range(at: 1), in: field),
+                          let idRange = Range(match.range(at: 2), in: field) else { continue }
+                    let kind = String(field[kindRange])
+                    if firstURIByKind[kind] == nil {
+                        firstURIByKind[kind] = "spotify:\(kind):\(field[idRange])"
+                    }
+                }
+            }
+        }
+        for preferredKind in ["track", "album", "playlist", "artist"] {
+            if let uri = firstURIByKind[preferredKind] { return uri }
+        }
+        return nil
     }
 
     /// Name of the music app playback should target: Spotify or Music —

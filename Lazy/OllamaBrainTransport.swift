@@ -236,7 +236,7 @@ final class OllamaBrainTransport {
 
     // MARK: - Streaming chat turn
 
-    /// Same shape as `GeminiBrainTransport.analyzeScreenshots` so the chain
+    /// Same shape as `ClaudeBrainTransport.analyzeScreenshots` so the chain
     /// wiring reads uniformly. The turn's screenshot is NOT ignored: it is
     /// downscaled to 640x360 and attached to the user message as an Ollama
     /// `images` array of raw base64 (no `data:` prefix — OpenAI-style
@@ -245,10 +245,12 @@ final class OllamaBrainTransport {
         images: [(data: Data, label: String)],
         systemPrompt: String,
         userPrompt: String,
+        queryClass: String = "general",
+        queryExcerpt: String? = nil,
         conversationHistoryPairs: [(userPlaceholder: String, assistantResponse: String)],
         onSentenceReady: ((String) -> Void)? = nil,
         onDelta: ((String) -> Void)? = nil
-    ) async throws -> OpenCodeChatClient.StreamedReply {
+    ) async throws -> StreamedReply {
         let modelID = try await resolveModel()
 
         guard let endpointURL = URL(string: Self.endpoint) else {
@@ -323,7 +325,7 @@ final class OllamaBrainTransport {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = bodyData
 
-        let sentenceStreamer = OpenCodeChatClient.SentenceStreamer(
+        let sentenceStreamer = SentenceStreamer(
             onSentenceReady: onSentenceReady,
             onDelta: onDelta
         )
@@ -334,6 +336,34 @@ final class OllamaBrainTransport {
 
         let turnStartedAt = ProcessInfo.processInfo.systemUptime
         var firstTokenAt: TimeInterval?
+
+        // M13 — the offline route's real cost, measured from before the
+        // request so a cold model load or a connection that never comes back
+        // is inside the window. The `defer` records on EVERY exit, and the
+        // ledger reads whole-Mac busy CPU rather than Clicky's own: the
+        // inference runs in the *ollama* daemon, so a self-only reading would
+        // report this route as free.
+        var accumulatedReplyText = ""
+        var ledgerPromptTokens: Int?
+        var ledgerCompletionTokens: Int?
+        var ledgerServerComputeMs: Int?
+        let efficiencyWindow = EfficiencyLedger.begin()
+        defer {
+            EfficiencyLedger.record(
+                route: "Ollama",
+                model: modelID,
+                window: efficiencyWindow,
+                replyText: accumulatedReplyText.isEmpty ? nil : accumulatedReplyText,
+                ttftMs: firstTokenAt.map { Int(($0 - turnStartedAt) * 1000) },
+                promptTokens: ledgerPromptTokens,
+                completionTokens: ledgerCompletionTokens,
+                serverComputeMs: ledgerServerComputeMs,
+                cloudCalls: 0,
+                searchRounds: 0,
+                queryClass: queryClass,
+                queryExcerpt: queryExcerpt
+            )
+        }
 
         let (bytes, response) = try await URLSession.shared.bytes(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
@@ -354,7 +384,8 @@ final class OllamaBrainTransport {
         // NDJSON: one JSON object per line. `message.content` carries the
         // token delta; `done` marks the final frame; an `error` key can
         // appear mid-stream (model unloaded, malformed request).
-        var accumulatedReplyText = ""
+        // (`accumulatedReplyText` is declared with the M13 ledger block above
+        // so the turn's `defer` can see it on every exit.)
         for try await line in bytes.lines {
             if Task.isCancelled { throw CancellationError() }
             guard !line.isEmpty,
@@ -376,6 +407,21 @@ final class OllamaBrainTransport {
                 sentenceStreamer.appendDelta(deltaText)
             }
             if (chunkJSON["done"] as? Bool) == true {
+                // M13 — Ollama reports its own numbers on the final frame, so
+                // the offline route gets exact tokens and exact server-side
+                // compute time for free (no extra request). `eval_count` /
+                // `prompt_eval_count` are always present; the durations are
+                // wall time at unknown parallelism, so they are recorded for
+                // the card and never used to derive joules.
+                if let evalCount = chunkJSON["eval_count"] as? Int {
+                    ledgerCompletionTokens = evalCount
+                }
+                if let promptEvalCount = chunkJSON["prompt_eval_count"] as? Int {
+                    ledgerPromptTokens = promptEvalCount
+                }
+                let promptEvalNanoseconds = (chunkJSON["prompt_eval_duration"] as? Int) ?? 0
+                let evalNanoseconds = (chunkJSON["eval_duration"] as? Int) ?? 0
+                ledgerServerComputeMs = (promptEvalNanoseconds + evalNanoseconds) / 1_000_000
                 break
             }
         }
@@ -391,7 +437,7 @@ final class OllamaBrainTransport {
             throw TransportError.streamError(message: "empty reply from \(modelID)")
         }
 
-        return OpenCodeChatClient.StreamedReply(
+        return StreamedReply(
             fullReplyText: accumulatedReplyText,
             alreadySpokenReplyPrefix: sentenceStreamer.alreadySpokenReplyPrefix
         )

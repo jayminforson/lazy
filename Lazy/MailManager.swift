@@ -98,7 +98,7 @@ final class MailManager: ObservableObject {
                 // externally) — the user must re-connect.
                 store.setAccountStatus("disconnected", for: provider)
                 lastErrors[provider] = "Needs reconnecting — tokens are gone."
-                print("📧 Mail(\(provider.rawValue)): connected row without tokens → marked disconnected")
+                MailOAuthService.log("📧 Mail(\(provider.rawValue)): connected row without tokens → marked disconnected")
                 publishState(for: provider)
             }
         }
@@ -107,16 +107,25 @@ final class MailManager: ObservableObject {
     // MARK: - Connect / disconnect
 
     func connect(_ provider: MailProvider) {
-        guard !connectingProviders.contains(provider), !isConnected(provider) else { return }
+        guard !connectingProviders.contains(provider), !isConnected(provider) else {
+            // The Connect button "did nothing" during the 2026-11 bug: a
+            // rejected callback held `connectingProviders` for the full
+            // 5-minute listener timeout (the fail-fast fix removes that).
+            // If a press is ever ignored again, say so where the evidence
+            // lives instead of silently returning.
+            MailOAuthService.log("📧 Mail(\(provider.rawValue)): connect press ignored — already connecting or already connected")
+            return
+        }
         connectingProviders.insert(provider)
         lastErrors[provider] = nil
         publishState(for: provider)
-        print("📧 Mail(\(provider.rawValue)): starting browser sign-in")
+        MailOAuthService.log("📧 Mail(\(provider.rawValue)): starting browser sign-in")
 
         Task {
             let tokens = await MailOAuthService.connect(provider)
             connectingProviders.remove(provider)
             guard let tokens else {
+                MailOAuthService.log("📧 Mail(\(provider.rawValue)): sign-in did not finish — see the 🪝/📧 OAuth lines above for the reason")
                 lastErrors[provider] = "Sign-in was cancelled or didn't finish."
                 publishState(for: provider)
                 return
@@ -124,14 +133,14 @@ final class MailManager: ObservableObject {
             let profile = await fetchProfile(provider, accessToken: tokens.accessToken)
             let email = profile ?? "(address unknown)"
             store.upsertConnectedAccount(provider: provider, email: email)
-            print("📧 Mail(\(provider.rawValue)): connected as \(email)")
+            MailOAuthService.log("📧 Mail(\(provider.rawValue)): connected as \(email)")
             publishState(for: provider)
             await syncProvider(provider)
         }
     }
 
     func disconnect(_ provider: MailProvider) {
-        print("📧 Mail(\(provider.rawValue)): disconnecting — revoking + wiping local rows")
+        MailOAuthService.log("📧 Mail(\(provider.rawValue)): disconnecting — revoking + wiping local rows")
         // M9.3 B5 — revoke now reads the Keychain off-main (async), so the
         // whole sequence runs as one ordered task: revocation must capture
         // the token BEFORE deleteTokens wipes it, or a revoked-never token
@@ -182,7 +191,12 @@ final class MailManager: ObservableObject {
     private func syncProvider(_ provider: MailProvider) async {
         guard isConnected(provider), !syncingProviders.contains(provider) else { return }
         guard let tokens = await MailOAuthService.validTokens(for: provider) else {
-            noteLastError(provider, "Token refresh failed — reconnect in Home → Settings → Mail")
+            // Chip the REAL cause now: `invalid_grant` (provider revoked or
+            // expired the token — Google's 7-day Testing-status expiry)
+            // vs a network blip. noteLastError lands it in brain.log too.
+            let reason = MailOAuthService.lastTokenFailureReason
+                ?? "Token refresh failed — reconnect in Home → Settings → Mail"
+            noteLastError(provider, reason)
             store.recordSyncPoll(provider: provider, succeeded: false)
             publishState(for: provider)
             return
@@ -566,7 +580,7 @@ final class MailManager: ObservableObject {
         case failed(String)
     }
 
-    /// "reply to X [saying …]" — newest matching message → Gemini fast
+    /// "reply to X [saying …]" — newest matching message → Claude fast
     /// draft → parked (approval card + M5.3 yes/no). Never sends alone.
     func createReplyDraft(matching query: String, instruction: String) async -> ReplyDraftOutcome {
         guard let message = store.latestMessage(matching: query) else {
@@ -689,6 +703,23 @@ final class MailManager: ObservableObject {
     }
 
     /// "check my email" — 24 h digest with the M6.2 flags surfaced.
+    /// S1 — the chat brain's search_mail tool: matching messages as text
+    /// (sender, date, subject, a body excerpt). Local SQLite, no network.
+    func mailSearchText(query: String, limit: Int = 5) -> String {
+        guard gmailStatus.isConnected || outlookStatus.isConnected else {
+            return "no mailbox is connected — the user can connect Gmail in Home → Settings → Mail."
+        }
+        let results = store.searchMessages(matching: query, limit: limit)
+        guard !results.isEmpty else { return "no synced email matches \"\(query)\" (only the last 30 days are kept)." }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "EEE d MMM h:mm a"
+        return results.map { message in
+            let sender = message.senderName ?? message.senderEmail ?? "unknown sender"
+            let body = message.body.replacingOccurrences(of: "\n", with: " ").prefix(500)
+            return "- from \(sender) · \(formatter.string(from: message.receivedAt)) · subject: \(message.subject)\n  \(body)"
+        }.joined(separator: "\n")
+    }
+
     func mailDigestLine() -> String {
         let connected = [MailProvider.gmail, MailProvider.outlook].filter { isConnected($0) }
         guard !connected.isEmpty else {
@@ -749,6 +780,12 @@ final class MailManager: ObservableObject {
 
     private func noteLastError(_ provider: MailProvider, _ text: String) {
         print("📧 Mail(\(provider.rawValue)): ⚠️ \(text)")
+        // Phase 0 (mail-reconnect fix): this per-provider chip reached the
+        // Settings card and the console only — never brain.log, so a
+        // post-mortem couldn't see WHY mail stopped (the global
+        // recordLastError chip has logged since M4.5d; this one is the
+        // mail twin).
+        BrainLog.line("mail(\(provider.rawValue)): ⚠️ \(text)")
         lastErrors[provider] = text
     }
 

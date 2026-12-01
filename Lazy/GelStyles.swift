@@ -2,86 +2,46 @@
 //  GelStyles.swift
 //  Clicky
 //
-//  The "gel" visual language: glossy dark plates with a top-light sweep,
-//  inner shadow, and soft outer lift — buttons, switches, and surfaces all
-//  share the same candy-shell treatment. Recreated from the HeyClicky
-//  reference (GelButton/GelSwitch/GelSurface); no shipped assets.
+//  UI2 — the "calmer look": flat cards, pill buttons, plain switches and a
+//  flat check disc, adaptive to light and dark mode (HomeTheme). The names
+//  are kept from the earlier glossy "gel" language (M2) so every call site
+//  — Home pages, the welcome tour — picks up the new look unchanged.
 //
 
 import SwiftUI
 import AppKit
 
-// MARK: - Gel Surface
+// MARK: - Surface
 
-/// A glossy dark plate: subtle vertical gradient, top gloss line, inner
-/// top shadow, and a soft outer drop — the base card/window material.
+/// A flat card: solid fill, hairline edge, faint lift.
 struct GelSurfaceModifier: ViewModifier {
     var cornerRadius: CGFloat = 20
-    var fillBase: Color = DS.Colors.surface1
-    var fillTop: Color = DS.Colors.surface2
+    var fill: Color = HomeTheme.card
 
     func body(content: Content) -> some View {
         content
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [fillTop, fillBase],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    // Top gloss sweep — the wet-gel highlight.
+                    .fill(fill)
                     .overlay(
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(0.07),
-                                        Color.white.opacity(0.0)
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            )
-                            .frame(height: cornerRadius * 2.2)
-                            .clipped(),
-                        alignment: .top
+                            .stroke(HomeTheme.cardStroke, lineWidth: 1)
                     )
-                    // Hairline: bright at top, dark at bottom — reads as an
-                    // edge catching light.
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .stroke(
-                                LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(0.14),
-                                        Color.white.opacity(0.04),
-                                        Color.black.opacity(0.25)
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 1
-                            )
-                    )
-                    .shadow(color: Color.black.opacity(0.35), radius: 18, x: 0, y: 10)
-                    .shadow(color: Color.black.opacity(0.20), radius: 4, x: 0, y: 2)
+                    .shadow(color: Color.black.opacity(0.10), radius: 12, x: 0, y: 4)
             )
     }
 }
 
 extension View {
-    /// Applies the shared gel plate treatment.
-    func gelSurface(cornerRadius: CGFloat = 20, fillBase: Color = DS.Colors.surface1, fillTop: Color = DS.Colors.surface2) -> some View {
-        self.modifier(GelSurfaceModifier(cornerRadius: cornerRadius, fillBase: fillBase, fillTop: fillTop))
+    /// Applies the shared flat card treatment.
+    func gelSurface(cornerRadius: CGFloat = 20) -> some View {
+        self.modifier(GelSurfaceModifier(cornerRadius: cornerRadius))
     }
 }
 
-// MARK: - Gel Button
+// MARK: - Button
 
-/// Glossy candy-shell button: rest gradient with top gloss, accent-tinted
-/// glow on hover, squish on press.
+/// Pill button: blue and filled when `accentTint`, otherwise a neutral tint.
 struct GelButtonStyle: ButtonStyle {
     var cornerRadius: CGFloat = 14
     var accentTint: Bool = false
@@ -91,146 +51,58 @@ struct GelButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 13, weight: .semibold))
-            .foregroundColor(DS.Colors.textPrimary)
-            .padding(.vertical, 10)
+            .foregroundColor(accentTint ? .white : HomeTheme.textPrimary)
+            .padding(.vertical, 9)
             .padding(.horizontal, 18)
             .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: plateColors(isPressed: configuration.isPressed),
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(configuration.isPressed ? 0.03 : 0.09),
-                                        Color.white.opacity(0.0)
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            )
-                            .frame(height: 22)
-                            .clipped(),
-                        alignment: .top
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .stroke(
-                                LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(isHovered ? 0.22 : 0.13),
-                                        Color.white.opacity(0.03),
-                                        Color.black.opacity(0.30)
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 1
-                            )
-                    )
+                Capsule()
+                    .fill(fillColor(isPressed: configuration.isPressed))
             )
-            .shadow(
-                color: (accentTint ? DS.Colors.accent : Color.black).opacity(isHovered ? 0.35 : 0.22),
-                radius: isHovered ? 10 : 6,
-                x: 0,
-                y: 3
+            .overlay(
+                Capsule()
+                    .stroke(accentTint ? Color.clear : HomeTheme.cardStroke, lineWidth: 1)
             )
-            .scaleEffect(configuration.isPressed ? 0.96 : (isHovered ? 1.02 : 1.0))
-            .animation(.easeOut(duration: configuration.isPressed ? 0.08 : 0.18), value: configuration.isPressed)
-            .animation(.easeOut(duration: 0.18), value: isHovered)
+            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation(.easeOut(duration: 0.15), value: isHovered)
             .onHover { hovering in
                 isHovered = hovering
                 if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
             }
     }
 
-    private func plateColors(isPressed: Bool) -> [Color] {
-        if isPressed {
-            return [DS.Colors.surface4, DS.Colors.surface3]
+    private func fillColor(isPressed: Bool) -> Color {
+        if accentTint {
+            return HomeTheme.accent.opacity(isPressed ? 0.80 : (isHovered ? 0.90 : 1))
         }
-        if isHovered {
-            return accentTint
-                ? [DS.Colors.accent.blendedWithWhite(fraction: 0.12), DS.Colors.accent]
-                : [DS.Colors.surface4, DS.Colors.surface3]
-        }
-        return [DS.Colors.surface3, DS.Colors.surface2]
+        return HomeTheme.fill(isPressed ? 0.14 : (isHovered ? 0.10 : 0.06))
     }
 }
 
-// MARK: - Gel Switch
+// MARK: - Switch
 
-/// Glossy toggle: inner-shadowed track, glossy thumb, accent when on.
+/// A plain switch: blue when on, neutral when off, white thumb.
 struct GelSwitchStyle: ToggleStyle {
-    @State private var isHovered = false
-
-    private let trackWidth: CGFloat = 42
-    private let trackHeight: CGFloat = 25
-    private let thumbSize: CGFloat = 19
+    private let trackWidth: CGFloat = 38
+    private let trackHeight: CGFloat = 22
+    private let thumbSize: CGFloat = 18
 
     func makeBody(configuration: Configuration) -> some View {
         let isOn = configuration.isOn
 
         Capsule()
-            .fill(
-                LinearGradient(
-                    colors: isOn
-                        ? [DS.Colors.accent.blendedWithWhite(fraction: 0.10), DS.Colors.accent]
-                        : [DS.Colors.surface4, DS.Colors.surface3],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
+            .fill(isOn ? HomeTheme.accent : HomeTheme.fill(0.16))
             .overlay(
-                Capsule()
-                    .stroke(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(isOn ? 0.30 : 0.14),
-                                Color.white.opacity(0.03),
-                                Color.black.opacity(0.35)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 1
-                    )
-            )
-            .overlay(
-                GeometryReader { geometry in
-                    Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: [Color.white, Color.white.opacity(0.82)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                        .frame(width: thumbSize, height: thumbSize)
-                        .shadow(color: .black.opacity(0.35), radius: 3, x: 0, y: 1.5)
-                        .overlay(
-                            Circle()
-                                .stroke(Color.black.opacity(0.12), lineWidth: 0.5)
-                        )
-                        .offset(
-                            x: isOn
-                                ? geometry.size.width - thumbSize - 3
-                                : 3,
-                            y: (geometry.size.height - thumbSize) / 2
-                        )
-                        .animation(.spring(response: 0.28, dampingFraction: 0.72), value: isOn)
-                }
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: thumbSize, height: thumbSize)
+                    .shadow(color: .black.opacity(0.22), radius: 2, x: 0, y: 1)
+                    .offset(x: isOn ? (trackWidth - thumbSize) / 2 - 2 : -(trackWidth - thumbSize) / 2 + 2)
+                    .animation(.spring(response: 0.25, dampingFraction: 0.8), value: isOn)
             )
             .frame(width: trackWidth, height: trackHeight)
-            .scaleEffect(isHovered ? 1.04 : 1.0)
-            .animation(.easeOut(duration: 0.15), value: isHovered)
+            .contentShape(Capsule())
             .onHover { hovering in
-                isHovered = hovering
                 if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
             }
             .onTapGesture {
@@ -239,40 +111,25 @@ struct GelSwitchStyle: ToggleStyle {
     }
 }
 
-// MARK: - Gel Checkmark
+// MARK: - Checkmark
 
-/// Small glossy success disc with a check — used in skills lists and
-/// completion rows.
+/// Small flat success disc with a check — skills lists and completion rows.
 struct GelCheckmark: View {
     var size: CGFloat = 18
 
     var body: some View {
         ZStack {
             Circle()
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            DS.Colors.success.blendedWithWhite(fraction: 0.18),
-                            DS.Colors.success
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-                .overlay(
-                    Circle()
-                        .stroke(Color.white.opacity(0.28), lineWidth: 1)
-                )
+                .fill(DS.Colors.success)
             Image(systemName: "checkmark")
                 .font(.system(size: size * 0.5, weight: .bold))
-                .foregroundColor(Color.black.opacity(0.75))
+                .foregroundColor(.white)
         }
         .frame(width: size, height: size)
-        .shadow(color: DS.Colors.success.opacity(0.45), radius: 4, y: 1)
     }
 }
 
-// MARK: - Gel Switch Convenience
+// MARK: - Switch Convenience
 
 extension ToggleStyle where Self == GelSwitchStyle {
     static var gel: GelSwitchStyle { GelSwitchStyle() }

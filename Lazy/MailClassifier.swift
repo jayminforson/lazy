@@ -7,7 +7,7 @@
 //  (extraction.py DEADLINE_PATTERNS/EVENT_PATTERNS with their exact scores),
 //  meeting-detail extraction, and the extractive fallback summary. No cloud
 //  involved in classification itself — only the optional summary (M6.2's
-//  MailSummarizer) touches Gemini.
+//  MailSummarizer) touches Claude.
 //
 
 import Foundation

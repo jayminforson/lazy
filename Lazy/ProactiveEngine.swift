@@ -36,6 +36,11 @@ final class ProactiveSuggestionEngine: ObservableObject {
     /// manager can append the ReplySource.scheduled transcript entry and
     /// update the notch badge mirror.
     var onDeliverBatch: (([LazySuggestion]) -> Void)?
+    /// UI3 — fired on every tick inside the morning window (daily rule on,
+    /// after 6 am, input active, no Focus, not paused), whether or not the
+    /// batch already went out today; the task-suggestion planner keeps its
+    /// own once-a-day guard.
+    var onMorningWindowOpen: (() -> Void)?
 
     // MARK: - Locks / state
 
@@ -151,14 +156,16 @@ final class ProactiveSuggestionEngine: ObservableObject {
         let calendar = Calendar.current
         guard calendar.component(.hour, from: now) >= 6 else { return }
 
-        let today = Self.dayString(now)
-        if lastDeliveredDay == today { return }
-
         // "while active" = recent keyboard/mouse input.
         guard idleSeconds < 300 else { return }
 
         if ruleEnabled(Rules.dnd), isDoNotDisturbActive { return }
         if let paused = pauseUntil, now < paused { return }
+
+        onMorningWindowOpen?()
+
+        let today = Self.dayString(now)
+        if lastDeliveredDay == today { return }
 
         var cards: [LazySuggestion] = []
 

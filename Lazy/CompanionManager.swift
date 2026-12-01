@@ -175,12 +175,11 @@ final class CompanionManager: ObservableObject {
     /// The chat window (typed messages + scrollable transcript + streaming
     /// assistant bubble). Lazily created so the window only exists on first use.
     /// Opened via the notch sheet's expand button.
-    private lazy var chatWindowController = ChatWindowController(companionManager: self)
 
     /// HeyClicky-style notch chat: pill at the top-center screen edge that
     /// toggles a chat sheet springing down from the top. The main entry
     /// point for typed chat (plus the ctrl+cmd+a hotkey).
-    private lazy var notchChatManager = NotchChatManager(companionManager: self)
+    private(set) lazy var notchChatManager = NotchChatManager(companionManager: self)
 
     // MARK: - M6 Mail
 
@@ -188,6 +187,16 @@ final class CompanionManager: ObservableObject {
     /// local SQLite store. Home → Settings → Mail drives it; M6.2–M6.4 hang
     /// classification, the sticky board, and drafts off this.
     let mailManager = MailManager()
+    /// C10 — Calendar / Reminders / Contacts / Notes / Music connectors.
+    let localConnectors = LocalConnectorsManager()
+    /// C11 — Google Calendar + Drive (one Google sign-in, own token).
+    let googleWorkspace = GoogleWorkspaceManager()
+
+    // MARK: Screen focus (S4) — what "this" means in a voice question
+    /// S5 — pen mode: circle/underline on screen, then ask.
+    let screenDrawMode = ScreenDrawModeManager()
+    private var pendingSelectionTask: Task<(text: String, app: String)?, Never>?
+    private var pendingScreenFocus: ScreenFocusContext?
 
     /// M6.3: the sticky board — a tilted handwritten note pasted on the
     /// desktop (todos + reminders + mail cards).
@@ -195,21 +204,36 @@ final class CompanionManager: ObservableObject {
 
     /// On-screen walkthrough card — shows while a [GUIDE:] walkthrough is
     /// active and the notch sheet is closed (B1 amended: user decision).
+    /// UI3 — morning task suggestions hanging under the notch.
+    let taskSuggestionsManager = TaskSuggestionsManager()
+    private(set) lazy var taskSuggestionsPanel = TaskSuggestionsPanelManager(
+        suggestionsManager: taskSuggestionsManager,
+        notchChatManager: notchChatManager
+    )
+    /// Text the chat composer should pick up the next time it shows (set by
+    /// "Adjust" on a task card; ChatView consumes and clears it).
+    @Published var composerDraftRequest: String?
+
+    /// C8 — background agents (scheduler + per-run state) and their HUD.
+    let backgroundAgentManager = BackgroundAgentManager()
+    private(set) lazy var agentHUD = AgentHUDWindowManager(
+        agentManager: backgroundAgentManager,
+        notchChatManager: notchChatManager,
+        taskSuggestionsManager: taskSuggestionsManager
+    )
+    /// Spoken outcomes of voice-launched agents, waiting for Clicky to be idle.
+    var pendingAgentAnnouncements: [String] = []
+    var agentAnnouncementTask: Task<Void, Never>?
+
     private lazy var guideStepOverlay = GuideStepOverlayManager(
         companionManager: self,
         notchChatManager: notchChatManager
     )
 
-    /// App-delegate wiring: the notch sheet header's house button opens the
-    /// Home dashboard. Called once at launch, before the sheet first opens.
-    func setNotchChatHomeHandler(_ handler: @escaping () -> Void) {
-        notchChatManager.onOpenHome = handler
-    }
-
-    /// House button: leaving chat for Home — close the sheet first so it
-    /// can't float over the dashboard.
-    func closeNotchChatSheet() {
-        notchChatManager.closeSheet()
+    /// App-delegate wiring (UI5): clicking the notch grows this Home window
+    /// out of it. Called once at launch.
+    func attachHomeWindow(_ homeWindowManager: HomeWindowManager) {
+        notchChatManager.attachHomeWindow(homeWindowManager)
     }
 
     /// Base URL for the Cloudflare Worker proxy. All API requests route
@@ -220,21 +244,15 @@ final class CompanionManager: ObservableObject {
         return ClaudeAPI(proxyURL: "\(Self.workerBaseURL)/chat", model: Self.fallbackWorkerModelID(forSemanticModelChoice: selectedModel))
     }()
 
-    /// Primary chat brain: talks to the local OpenCode server, which calls
-    /// free vision models (space-bunny-free / step-5-preview-free) with the
-    /// user's own OpenCode credentials. The worker-based claudeAPI above is
-    /// only used when this bridge is unavailable.
-    let openCodeChatClient = OpenCodeChatClient()
-
-    /// Primary brain transport #1: Gemini free tier called directly (skipped
-    /// entirely when no API key is configured). The local OpenCode bridge
-    /// above stays attempt #2 and the worker claudeAPI attempt #3.
+    /// Primary brain transport #1 (C1): Claude called directly over the
+    /// native Messages API (skipped entirely when no key is configured).
+    /// The Cloudflare worker is attempt #2, local Ollama the last word.
     /// Internal (not private) since M8: +Conversations activates the
     /// per-conversation brain history on open/create/delete (M2 access rule).
-    let geminiBrainTransport = GeminiBrainTransport()
+    let claudeBrainTransport = ClaudeBrainTransport()
 
     /// M9 — offline fallback brain: a LOCAL Ollama server (127.0.0.1:11434).
-    /// Rung #0 (before Gemini) when there is no network route at all — the
+    /// Rung #0 (before Claude) when there is no network route at all — the
     /// cloud links could only burn timeout budget — and the final rung after
     /// the worker fails. Text-only by design (the pulled instruct models
     /// have no vision); $0 forever, no new credential.
@@ -242,8 +260,17 @@ final class CompanionManager: ObservableObject {
 
     lazy var elevenLabsTTSClient: ElevenLabsTTSClient = {
         let client = ElevenLabsTTSClient(proxyURL: "\(Self.workerBaseURL)/tts")
-        client.onQueueFailure = { [weak self] error in
-            self?.noteTTSSynthesisFailure(error)
+        client.onQueueFailure = { [weak self] error, unspokenText in
+            guard let self else { return }
+            self.noteTTSSynthesisFailure(error)
+            // Speak the words that never made it to audio. If the reply is
+            // still being assembled, respond() later speaks the FULL reply
+            // through the same latest-wins system voice, which supersedes
+            // this — so nothing is ever spoken twice on top of itself.
+            let trimmedUnspokenText = unspokenText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedUnspokenText.isEmpty {
+                self.speakViaSystemVoice(trimmedUnspokenText)
+            }
         }
         return client
     }()
@@ -400,6 +427,7 @@ final class CompanionManager: ObservableObject {
     private var publishStormCancellable: AnyCancellable?
     private var chatToggleCancellables = Set<AnyCancellable>()
     private var accessibilityCheckTimer: Timer?
+    private var lastPermissionRefreshAt: Date = .distantPast
     private var pendingKeyboardShortcutStartTask: Task<Void, Never>?
     /// Captured when a keyboard-shortcut session starts so flipping the
     /// panel's dictation toggle mid-recording can't misroute the transcript
@@ -440,7 +468,8 @@ final class CompanionManager: ObservableObject {
     /// Used by the panel to show accurate status text ("Active" vs "Ready").
     @Published private(set) var isOverlayVisible: Bool = false
 
-    /// The selected brain as a semantic choice ("fast" or "smart"),
+    /// The selected brain as a semantic choice ("fast", "smart", or the
+    /// M14 opt-in "auto" that lets `CompanionRouter` pick per turn),
     /// persisted to UserDefaults. Older builds stored Claude model IDs
     /// (claude-sonnet-4-6 / claude-opus-4-6); those are migrated here so
     /// existing installs keep their Sonnet→fast / Opus→smart preference.
@@ -452,7 +481,10 @@ final class CompanionManager: ObservableObject {
         switch storedChoice {
         case "claude-opus-4-6":
             migratedChoice = "smart"
-        case "fast", "smart":
+        // "auto" must be listed here or the default arm would rewrite it to
+        // "fast" on every launch and the Auto tier would never survive a
+        // relaunch — a silent reset of an explicit user choice.
+        case "fast", "smart", "auto":
             migratedChoice = storedChoice ?? "fast"
         default:
             migratedChoice = "fast"
@@ -470,19 +502,55 @@ final class CompanionManager: ObservableObject {
     /// M7.1 — Pip's identity is speed: with Pip active the brain always
     /// runs the fast tier, even when Smart is selected in Settings (the
     /// hero card says "runs fast by design" so it's never mysterious).
-    /// Every chain link receives this effective choice, so Gemini, the
-    /// serve bridge and the worker fallback all stay consistent.
+    /// Every chain link receives this effective choice, so Claude and the
+    /// worker fallback stay consistent.
     var effectiveSemanticModelChoice: String {
         activePersonaID == LazyPersona.pipID ? "fast" : selectedModel
     }
+
+    /// M14 — the tier a turn ACTUALLY runs on. Fast and Smart pass through
+    /// untouched (the locked invariant); only "auto" is handed to the router,
+    /// which returns a real tier — "auto" never reaches a transport, where it
+    /// would silently fall back to fast inside `modelID(for:)`.
+    ///
+    /// `query` is the raw utterance or run goal: the classifier must see what
+    /// the user actually said, not the enriched prompt (skill injection and
+    /// mail awareness push every message past the length thresholds and would
+    /// classify the whole app as one long query).
+    func resolvedModelChoice(for query: String, isRun: Bool) -> String {
+        let setting = effectiveSemanticModelChoice
+        guard setting == "auto" else { return setting }
+        let decision = CompanionRouter.decide(query: query, setting: setting, isRun: isRun)
+        // Evidence line, not a console print (M4.5e's noise rule): a routing
+        // decision with no recorded reason is the silent-swap behaviour M7.7
+        // exists to prevent. Deduplicated because a run resolves once per tool
+        // step — twelve identical lines for one goal would be noise, not
+        // evidence.
+        let logKey = "\(decision.tier)|\(decision.queryClass.rawValue)|\(decision.reason)"
+        if logKey != lastRouteLogKey {
+            lastRouteLogKey = logKey
+            BrainLog.line("route: \(decision.tier) · class=\(decision.queryClass.rawValue) · \(decision.reason)")
+        }
+        return decision.tier
+    }
+
+    /// Last `route:` line written, so a repeated decision inside one run is
+    /// logged once. Deliberately not persisted: it is log hygiene, not state
+    /// the router needs.
+    private var lastRouteLogKey: String?
 
     /// Model ID sent to the Cloudflare worker chat route (the fallback brain).
     /// The worker currently overrides this with its own FREE_CHAT_MODEL, but a
     /// sensible ID keeps the fallback path correct if that override is removed.
     private static func fallbackWorkerModelID(forSemanticModelChoice semanticModelChoice: String) -> String {
-        semanticModelChoice == "smart"
-            ? "google/gemma-4-26b-a4b-it:free"
-            : "dots-studio/dots-3-note-preview:free"
+        // "auto" resolves per turn for every link that can see the query, but
+        // the worker cannot — it only ever runs after every other link has
+        // already failed, which is exactly the moment not to hand it the weak
+        // model. It gets smart, and says so rather than silently falling to
+        // the fast default.
+        semanticModelChoice == "fast"
+            ? "dots-studio/dots-3-note-preview:free"
+            : "google/gemma-4-26b-a4b-it:free"
     }
 
     /// User preference for whether the push-to-talk shortcut should behave
@@ -513,6 +581,14 @@ final class CompanionManager: ObservableObject {
         }
         return decodedSkills
     }()
+
+    /// M12 — Agent Skills installed from GitHub (agentskills.io `SKILL.md`
+    /// files). Separate store from `userSkills` (which are one-line personal
+    /// prompts) and from the 38 bundled MIT skills. The setter is internal,
+    /// not `private(set)`, because the scan/install/remove/re-sync methods
+    /// live in `ImportedSkills.swift` — the M2 access rule: cross-file
+    /// extensions cannot see `private` members.
+    @Published var importedSkills: [ImportedSkills.Record] = ImportedSkills.loadFromDisk()
 
     /// Last failure Clicky surfaced to the user (classified, human-readable),
     /// persisted so the panel can show it after a restart.
@@ -588,6 +664,7 @@ final class CompanionManager: ObservableObject {
         // with Xcode, so a hang must leave evidence behind (brain.log).
         MainThreadStallReporter.start()
         BrainLog.line("— Clicky launched —")
+        Task { await googleWorkspace.restore() }
 
         refreshAllPermissions()
         print("🔑 Lazy start — accessibility: \(hasAccessibilityPermission), screen: \(hasScreenRecordingPermission), mic: \(hasMicrophonePermission), screenContent: \(hasScreenContentPermission), onboarded: \(hasCompletedOnboarding)")
@@ -639,9 +716,9 @@ final class CompanionManager: ObservableObject {
             self?.speakTranscriptionProducedNoTextLine()
         }
 
-        // Warm the local OpenCode bridge (health + session checks) so the
-        // first voice interaction doesn't pay for cold preflight round trips.
-        openCodeChatClient.warmUp()
+        // Warm the Claude connection so the first interaction doesn't pay a
+        // cold TLS handshake.
+        warmUpPrimaryBrainConnection()
 
         // M8 — restore the conversation store (each chat keeps its own
         // transcript); the sheet still opens on a fresh chat (beginFreshChat
@@ -656,6 +733,7 @@ final class CompanionManager: ObservableObject {
         // M3: proactive engine — batch deliveries append a scheduled
         // transcript entry; unread count mirrors onto this manager for the
         // notch pill badge.
+        configureTaskSuggestions()
         proactiveEngine.onDeliverBatch = { [weak self] cards in
             self?.deliverScheduledSuggestions(cards, source: .scheduled)
         }
@@ -674,6 +752,7 @@ final class CompanionManager: ObservableObject {
             self?.stickyBoardManager.flash(itemID: "reminder:\(id)")
         }
         stickyBoardManager.start()
+        configureBackgroundAgents()
 
         // If the user already completed onboarding AND all permissions are
         // still granted, show the cursor overlay immediately. If permissions
@@ -951,13 +1030,28 @@ final class CompanionManager: ObservableObject {
     /// Polls all permissions frequently so the UI updates live after the
     /// user grants them in System Settings. Screen Recording is the exception —
     /// macOS requires an app restart for that one to take effect.
+    ///
+    /// C9 — every check here is a synchronous call to the system's
+    /// permission server (tccd) on the main thread. Once everything is
+    /// granted there is nothing to watch for but a revocation, so the poll
+    /// drops to every 30 s instead of paying two blocking calls every 1.5 s
+    /// for the whole session.
     private func startPermissionPolling() {
         accessibilityCheckTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshAllPermissions()
+                guard let self else { return }
+                let now = Date()
+                if self.allPermissionsGranted,
+                   now.timeIntervalSince(self.lastPermissionRefreshAt) < Self.grantedPermissionRefreshInterval {
+                    return
+                }
+                self.lastPermissionRefreshAt = now
+                self.refreshAllPermissions()
             }
         }
     }
+
+    private static let grantedPermissionRefreshInterval: TimeInterval = 30
 
     private func bindAudioPowerLevel() {
         audioPowerCancellable = buddyDictationManager.$currentAudioPowerLevel
@@ -1019,6 +1113,29 @@ final class CompanionManager: ObservableObject {
                 self?.toggleNotchChat()
             }
             .store(in: &chatToggleCancellables)
+
+        globalPushToTalkShortcutMonitor
+            .drawModeTogglePublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                self?.toggleDrawMode()
+            }
+            .store(in: &chatToggleCancellables)
+
+        globalPushToTalkShortcutMonitor
+            .escapePublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                guard let self, self.screenDrawMode.isActive else { return }
+                self.screenDrawMode.end(reason: "Esc")
+            }
+            .store(in: &chatToggleCancellables)
+        screenDrawMode.onTypedQuestion = { [weak self] question in
+            guard let self else { return }
+            // Typed answers land in the chat — open it so the reply is seen.
+            self.submitTypedMessage(question)
+            self.notchChatManager.openHomeChat()
+        }
     }
 
     private func handleShortcutTransition(_ transition: BuddyPushToTalkShortcut.ShortcutTransition) {
@@ -1048,6 +1165,13 @@ final class CompanionManager: ObservableObject {
 
         // Don't register push-to-talk while the onboarding video is playing
         guard !showOnboardingVideo else { return }
+
+        // S4 — read the selection NOW, while the user's app still has focus,
+        // and open the drag-a-box layer for the length of the hold.
+        if submissionBehavior == .runAsCommand {
+            pendingScreenFocus = nil
+            pendingSelectionTask = Task { await ScreenFocus.selectedText() }
+        }
 
         // Cancel any pending transient hide so the overlay stays visible
         transientHideTask?.cancel()
@@ -1107,9 +1231,10 @@ final class CompanionManager: ObservableObject {
         pendingKeyboardShortcutStartTask = nil
         buddyDictationManager.interruptForNewKeyboardShortcutPress()
 
-        // Re-warm the bridge preflight so the reply path starts hot.
+        // Re-warm the brain connection so the reply request at key-up starts
+        // on an already-open connection.
         if submissionBehavior == .runAsCommand {
-            openCodeChatClient.warmUp()
+            warmUpPrimaryBrainConnection()
         }
 
         pendingKeyboardShortcutStartTask = Task {
@@ -1136,6 +1261,28 @@ final class CompanionManager: ObservableObject {
         }
     }
 
+    /// S4 — the focus captured at key-release for this voice turn (≤60 s
+    /// old), with the selection read at key-press folded in.
+    private func consumeScreenFocus() async -> ScreenFocusContext? {
+        guard var focus = pendingScreenFocus else { return nil }
+        pendingScreenFocus = nil
+        let selectionTask = pendingSelectionTask
+        pendingSelectionTask = nil
+        guard Date().timeIntervalSince(focus.createdAt) < 60 else { return nil }
+        if let selection = await selectionTask?.value {
+            focus.selectedText = selection.text
+            focus.selectedTextApp = selection.app
+        }
+        return focus
+    }
+
+    /// Warms the Claude connection on key-down (no-op without a key).
+    func warmUpPrimaryBrainConnection() {
+        if claudeBrainTransport.isConfigured {
+            claudeBrainTransport.warmUpConnection()
+        }
+    }
+
     private func handleKeyboardShortcutReleased() {
         // Cancel the pending start task in case the user released the shortcut
         // before the async startPushToTalk had a chance to begin recording.
@@ -1148,9 +1295,23 @@ final class CompanionManager: ObservableObject {
             LazyLatency.mark("key-up")
         }
 
-        pendingKeyboardShortcutStartTask?.cancel()
+        // Once the microphone is live the utterance is being buffered — the
+        // start task must be allowed to finish connecting so the press is
+        // FINALIZED (the dictation manager flushes + finalizes the moment the
+        // provider opens). Cancelling it here dropped every command spoken
+        // faster than the 1.5–4 s AssemblyAI connect. Before capture starts
+        // (still in the permission check) cancelling is still correct.
+        if !buddyDictationManager.hasStartedCapturingAudio {
+            pendingKeyboardShortcutStartTask?.cancel()
+        }
         pendingKeyboardShortcutStartTask = nil
         buddyDictationManager.stopPushToTalkFromKeyboardShortcut()
+
+        // S4 — where the pointer was when they let go (pen marks, if any,
+        // are taken from screenDrawMode by the turn itself).
+        if submissionBehavior == .runAsCommand {
+            pendingScreenFocus = ScreenFocusContext(pointer: NSEvent.mouseLocation)
+        }
 
         // Start the screenshot now so it overlaps AssemblyAI's turn-end
         // wait — the response task consumes it when the transcript lands.
@@ -1223,24 +1384,12 @@ final class CompanionManager: ObservableObject {
         voiceState = .responding
     }
 
-    /// Compact recap of the last few exchanges for a freshly rotated OpenCode
-    /// session (the client rotates at `sessionRotationMessageThreshold`, when
-    /// server-side prefill would otherwise grow unbounded). Sent once, right
-    /// after rotation, so follow-ups keep context without re-prefilling
-    /// Builds the seed text for a freshly rotated OpenCode session, which has
-    /// no server-side memory yet. Prefers the server-written summary from the
-    /// last rotation (covers the whole rotated-out session), then the most
-    /// recent in-memory exchanges; on app relaunch (empty `conversationHistory`
-    /// and no summary) falls back to the persisted typed transcript.
+    /// Seed text for a fresh conversation (a new Claude history): the most recent in-memory exchanges, or — after
+    /// an app relaunch, with `conversationHistory` empty — the tail of the
+    /// persisted typed transcript. Sent once, so follow-ups keep context
+    /// without re-prefilling the whole old conversation.
     private func conversationSeedForNewSession() -> String? {
         var seedSections: [String] = []
-
-        // The server-side summary captured at the last rotation is the
-        // richest continuity source — it condenses the entire old session.
-        if let persistedSessionSummary = openCodeChatClient.persistedSessionSummary,
-           !persistedSessionSummary.isEmpty {
-            seedSections.append("Summary of an earlier conversation:\n\(persistedSessionSummary)")
-        }
 
         if !conversationHistory.isEmpty {
             let recentExchanges = conversationHistory.suffix(2).map { entry in
@@ -1303,9 +1452,13 @@ final class CompanionManager: ObservableObject {
         // run itself instead of going to the brain — the run is the live
         // task, and the word on its own needs no reply.
         if isAgentRunActive, Self.isAgentRunStopCommand(userMessageText) {
+            let stoppedRunCount = backgroundAgentManager.activeRuns.count
             cancelActiveAgentRun()
             if source == .typed {
-                appendChatMessage(role: .assistant, text: "Stopped the agent run.")
+                appendChatMessage(
+                    role: .assistant,
+                    text: stoppedRunCount == 1 ? "Stopped the agent." : "Stopped all \(stoppedRunCount) agents."
+                )
             } else {
                 currentResponseTask = Task {
                     voiceState = .processing
@@ -1424,6 +1577,27 @@ final class CompanionManager: ObservableObject {
                 riskConfirmationTimeoutTask = nil
             }
 
+            // C8 — a background agent paused on a question (ask_user): the
+            // user's next message IS the answer (the amber HUD card says so),
+            // no brain call. Second only to a pending yes/no, so a risk ask
+            // can't be answered into an agent by accident.
+            if let answeredRun = backgroundAgentManager.answerOldestWaitingRun(userMessageText) {
+                let acknowledgement = "Got it — passing that to the agent working on \"\(answeredRun.title)\"."
+                print("🤖 Agent answer routed to \(answeredRun.id.uuidString.prefix(8))")
+                if speakReply {
+                    await speakOutcomeLine("Got it.")
+                } else {
+                    chatStreamingReplyText = ""
+                    chatIsResponding = false
+                    appendChatMessage(role: .assistant, text: acknowledgement)
+                }
+                if !Task.isCancelled && speakReply {
+                    voiceState = .idle
+                    scheduleTransientHideIfNeeded()
+                }
+                return
+            }
+
             // Suggestion pause/resume — local intent (locked M3 rule), no
             // brain call: "ignore breaks until 3pm" hushes every batch until
             // then; resume phrases clear it early. Strict phrases only —
@@ -1475,7 +1649,7 @@ final class CompanionManager: ObservableObject {
             }
 
             // M6.4 — mail intents: "check my email" digest + "reply to X"
-            // (Gemini fast draft → approval card + M5.3 yes/no). Strict
+            // (Claude fast draft → approval card + M5.3 yes/no). Strict
             // phrases; the reply NEVER sends on its own — it parks the
             // ask first (PTT-safe), exactly like the empty-trash gate.
             if fileAttachments.isEmpty, Self.isMailDigestIntent(userMessageText) {
@@ -1606,7 +1780,7 @@ final class CompanionManager: ObservableObject {
             // fallback chunk), which is the number that matters for perceived
             // speed. Shared by both paths so it can only fire once.
             var hasMarkedFirstBrainDelta = false
-            // True once the local bridge failed and the worker fallback was
+            // True once Claude failed (or had no key) and the worker fallback was
             // attempted — lets the final catch say "brain AND backup" instead
             // of blaming only the last error.
             var didFailOverToWorker = false
@@ -1656,6 +1830,52 @@ final class CompanionManager: ObservableObject {
                     )
                 }
 
+                // S4 — voice questions: mark the pointer / drawn box on the
+                // screenshot, add a sharp close-up of a box, and say what the
+                // user has selected.
+                // S5 — pen marks win: ink on the screenshot, a sharp close-up
+                // of the marked area, and the text inside it (on-device OCR).
+                let drawnMarks = screenDrawMode.takeMarksForQuestion()
+                if let drawnMarks {
+                    for (index, capture) in screenCaptures.enumerated() where index < labeledImages.count {
+                        if let inked = drawnMarks.annotatedImage(capture) {
+                            labeledImages[index] = (data: inked, label: labeledImages[index].label + " — the user's pen marks are drawn in blue")
+                        }
+                    }
+                    var closeUp: Data?
+                    var recognizedText: String?
+                    if let area = drawnMarks.focusArea {
+                        closeUp = await ScreenFocus.closeUp(of: area)
+                        if let closeUp {
+                            labeledImages.append((data: closeUp, label: "close-up of exactly what the user marked with the pen"))
+                            recognizedText = await DrawnMarks.recognizedText(in: closeUp)
+                        }
+                    }
+                    fileContextSections.insert(
+                        drawnMarks.promptNote(hasCloseUp: closeUp != nil, recognizedText: recognizedText),
+                        at: 0
+                    )
+                    BrainLog.line("pen: \(drawnMarks.strokes.count) mark(s)\(closeUp != nil ? " + close-up" : "")\(recognizedText != nil ? " + \(recognizedText!.count) OCR chars" : "")")
+                }
+
+                if source == .voice, let focus = await consumeScreenFocus() {
+                    var pointerImagePoint: CGPoint?
+                    // With pen marks the pointer is just where the hand rested.
+                    let pointer = drawnMarks == nil ? focus.pointer : nil
+                    for (index, capture) in screenCaptures.enumerated() where index < labeledImages.count {
+                        if let marked = ScreenFocus.annotatedImage(capture, pointer: pointer, highlight: nil) {
+                            labeledImages[index] = (data: marked, label: labeledImages[index].label)
+                        }
+                        if pointerImagePoint == nil, let pointer {
+                            pointerImagePoint = ScreenFocus.imagePoint(of: pointer, in: capture)
+                        }
+                    }
+                    if let note = ScreenFocus.promptNote(for: focus, pointerImagePoint: pointerImagePoint, hasCloseUp: false) {
+                        fileContextSections.insert(note, at: drawnMarks == nil ? 0 : 1)
+                    }
+                    BrainLog.line("focus: \(pointer != nil ? "pointer" : "pen")\(focus.selectedText != nil ? " + \(focus.selectedText!.count) selected chars" : "")")
+                }
+
                 let enrichedUserPrompt: String
                 if fileContextSections.isEmpty {
                     enrichedUserPrompt = userMessageText
@@ -1671,9 +1891,10 @@ final class CompanionManager: ObservableObject {
                 let offlineBrainForced = UserDefaults.standard.bool(forKey: "clickyOfflineBrainOnly")
                 let isOfflineTurn = offlineBrainForced || !NetworkStatusMonitor.shared.isOnline
 
-                // B2 — bundled-skill injection: purely local match against
-                // the 38 bundled skills; matched bodies ride along AFTER the
-                // user's message (the catalog itself lives in the system
+                // B2 — skill injection: purely local match against BOTH
+                // catalogs (the 38 bundled MIT skills plus anything M12
+                // installed from GitHub); matched bodies ride along AFTER
+                // the user's message (the catalog itself lives in the system
                 // prompt). No match = zero extra bytes.
                 var brainUserPrompt = enrichedUserPrompt
                 // M9.2 — skipped offline: up to two FULL skill bodies (16KB
@@ -1681,11 +1902,12 @@ final class CompanionManager: ObservableObject {
                 // model with no tools, no network and no screen. On a CPU
                 // that is tens of seconds of prompt evaluation buying
                 // nothing.
-                let matchedBundledSkills = isOfflineTurn
+                let matchedSkills = isOfflineTurn
                     ? []
-                    : BundledSkills.matchingEntries(forMessage: userMessageText)
-                if let skillInjectionBlock = BundledSkills.injectionBlock(for: matchedBundledSkills) {
-                    print("📚 Bundled skills: injecting \(matchedBundledSkills.map(\.name).joined(separator: ", "))")
+                    : matchedSkillEntries(forMessage: userMessageText)
+                if let skillInjectionBlock = BundledSkills.injectionBlock(for: matchedSkills) {
+                    SkillBench.recordMatched(names: matchedSkills.map(\.name))
+                    print("📚 Skills: injecting \(matchedSkills.map(\.name).joined(separator: ", "))")
                     brainUserPrompt += "\n\n" + skillInjectionBlock
                 }
 
@@ -1700,6 +1922,31 @@ final class CompanionManager: ObservableObject {
                     brainUserPrompt += "\n\n" + mailAwareness
                 }
 
+                // M15 — long-horizon memory: one local FTS5 query against the
+                // indexed folder, appended ONLY when something clears the score
+                // threshold. Nothing indexed = zero bytes (the same invariant
+                // M12 and M14 hold); retrieval is local, so the online path
+                // pays one bounded query and no request. Runs offline too —
+                // unlike skills/mail this context needs no network and the
+                // offline brain can act on it.
+                if let memoryContext = MemoryStore.memoryContextBlock(for: userMessageText) {
+                    brainUserPrompt += "\n\n" + memoryContext
+                }
+
+                // C10 — connected Mac apps (Calendar, Reminders, Contacts,
+                // Notes, music player): read ONLY when the message asks about
+                // one of them; otherwise zero bytes and zero work. Local, so
+                // it rides offline turns too.
+                if let connectorContext = await LocalConnectors.contextBlock(for: userMessageText) {
+                    brainUserPrompt += "\n\n" + connectorContext
+                }
+
+                // C11 — Google Calendar / Drive: same cue rule (zero bytes
+                // otherwise); network, so skipped on offline turns.
+                if !isOfflineTurn, let googleContext = await GoogleWorkspace.contextBlock(for: userMessageText) {
+                    brainUserPrompt += "\n\n" + googleContext
+                }
+
                 // B1 nudge — walkthrough-shaped asks get an explicit on-turn
                 // reminder so the model can't skip the [GUIDE:] tags (the
                 // protocol lives in the system prompt; free models drift).
@@ -1708,9 +1955,9 @@ final class CompanionManager: ObservableObject {
                     brainUserPrompt += "\n\nThis is a step-by-step walkthrough request — per the walkthrough tutoring instructions, append one [GUIDE:step] tag per step at the end of your reply."
                 }
 
-                // Freshness nudge (M4) — free models drift from the search-
-                // hook instruction; time-sensitive phrasing gets a format-free
-                // reminder. Gemini link only: the marker format lives solely
+                // Freshness nudge (M4) — models drift from the search-hook
+                // instruction; time-sensitive phrasing gets a format-free
+                // reminder. Claude link only: the marker format lives solely
                 // in that transport's prompt, so serve/worker fallbacks can
                 // never leak a raw marker into speech. Skipped when the
                 // transport already searched proactively (M4.5b) — the hook
@@ -1718,18 +1965,28 @@ final class CompanionManager: ObservableObject {
                 // would only confuse the model. Offline there is no search
                 // hook to point at either.
                 if !isOfflineTurn,
-                   geminiBrainTransport.isConfigured,
+                   claudeBrainTransport.isConfigured,
                    Self.needsCurrentInformation(userMessageText),
                    !Self.warrantsProactiveSearch(userMessageText) {
                     brainUserPrompt += "\n\nThis may need current information — if the answer could have changed recently, use your web search hook from your instructions first."
                 }
 
-                // Brain chain (locked): Gemini free direct first (history kept
-                // locally inside the transport, whole attempt skipped with no
-                // key), then the local OpenCode server (memory server-side in
-                // its session), then the worker — every link streams text so
-                // TTS (voice) or the chat bubble (typed) can start before
-                // generation finishes.
+                // Brain chain (locked, C1): Claude direct first (native
+                // Messages API, history kept locally inside the transport,
+                // whole attempt skipped with no key), then the Cloudflare
+                // worker, then local Ollama — every link streams text so TTS (voice) or the
+                // chat bubble (typed) can start before generation finishes.
+                //
+                // M14 — resolve the tier and classify the query ONCE for the
+                // whole chain. Resolving per link would let Claude answer on
+                // one tier and the worker fallback on another within a single
+                // turn, and would print a `route:` evidence line per link.
+                // `userMessageText` is the raw utterance: classifying
+                // `brainUserPrompt` instead would measure the injected skill
+                // and mail blocks rather than what the user asked.
+                let turnTier = resolvedModelChoice(for: userMessageText, isRun: false)
+                let turnQueryClass = CompanionRouter.classify(userMessageText).rawValue
+
                 var fullResponseText = ""
                 var alreadySpokenReplyPrefix = ""
 
@@ -1756,11 +2013,13 @@ final class CompanionManager: ObservableObject {
                             images: labeledImages,
                             systemPrompt: offlineCompanionSystemPrompt,
                             userPrompt: brainUserPrompt,
+                            queryClass: turnQueryClass,
+                            queryExcerpt: userMessageText,
                             // M9.2 — the SAME per-conversation memory the
                             // cloud link uses, not the serve-link pairs
                             // (those only ever carried typed turns, which is
                             // why every offline turn logged history=0).
-                            conversationHistoryPairs: geminiBrainTransport.historyPairs(),
+                            conversationHistoryPairs: claudeBrainTransport.historyPairs(),
                             onSentenceReady: speakReply ? { [weak self] sentence in
                                 self?.handleEarlyReplySentence(sentence)
                             } : nil,
@@ -1777,7 +2036,7 @@ final class CompanionManager: ObservableObject {
                         // M9.2 — record the offline turn in the per-chat
                         // memory so the NEXT turn (offline or later online)
                         // still has this context.
-                        geminiBrainTransport.rememberExchange(
+                        claudeBrainTransport.rememberExchange(
                             userTurnText: userMessageText,
                             replyText: fullResponseText
                         )
@@ -1792,18 +2051,26 @@ final class CompanionManager: ObservableObject {
                     }
                 }
 
-                if fullResponseText.isEmpty, geminiBrainTransport.isConfigured {
+                if fullResponseText.isEmpty, claudeBrainTransport.isConfigured {
                     do {
-                        let streamedReply = try await geminiBrainTransport.analyzeScreenshots(
+                        let streamedReply = try await claudeBrainTransport.analyzeScreenshots(
                             images: labeledImages,
                             systemPrompt: companionSystemPrompt,
-                            semanticModelChoice: effectiveSemanticModelChoice,
+                            semanticModelChoice: turnTier,
                             userPrompt: brainUserPrompt,
+                            queryClass: turnQueryClass,
+                            queryExcerpt: userMessageText,
                             conversationSeed: conversationSeedForNewSession(),
                             // M4.5b: the raw utterance, not brainUserPrompt — that
                             // one carries the skills/nudge/awareness blocks and
                             // would make a noisy search query.
                             searchQueryHint: userMessageText,
+                            // S1 — the brain's own Mac/online lookups. The
+                            // offline fast path never reaches this link.
+                            toolSession: ChatToolSession(userMessage: userMessageText, mailManager: mailManager),
+                            // S6 — memory keeps the user's words, not the
+                            // context blocks appended for this one turn.
+                            historyUserText: userMessageText,
                             onSentenceReady: speakReply ? { [weak self] sentence in
                                 self?.handleEarlyReplySentence(sentence)
                             } : nil,
@@ -1822,48 +2089,17 @@ final class CompanionManager: ObservableObject {
                         // Drop any sentences the failed attempt already queued
                         // so the next chain link isn't spoken on top of them.
                         elevenLabsTTSClient.stopPlayback()
-                        print("⚠️ Gemini direct brain failed, falling back to local bridge: \(error)")
-                        BrainLog.line("chain: Gemini direct failed (\(error)) — falling back to local serve (slower link)")
-                        LazyAnalytics.trackResponseError(error: "gemini: \(error.localizedDescription)")
+                        print("⚠️ Claude direct brain failed, falling back to worker chat: \(error)")
+                        BrainLog.line("chain: Claude direct failed (\(error)) — falling back to Cloudflare worker")
+                        LazyAnalytics.trackResponseError(error: "claude: \(error.localizedDescription)")
                     }
                 }
 
                 if fullResponseText.isEmpty {
                     do {
-                        let streamedReply = try await openCodeChatClient.analyzeScreenshots(
-                            images: labeledImages,
-                            systemPrompt: companionSystemPrompt,
-                            semanticModelChoice: effectiveSemanticModelChoice,
-                            userPrompt: brainUserPrompt,
-                            // Only consumed when the client just rotated to a
-                            // fresh session (it has no server-side memory then).
-                            conversationSeed: conversationSeedForNewSession(),
-                            // Sentence-level early speech only applies to voice —
-                            // typed replies are silent and stream via onDelta.
-                            onSentenceReady: speakReply ? { [weak self] sentence in
-                                self?.handleEarlyReplySentence(sentence)
-                            } : nil,
-                            onDelta: { [weak self] displayText in
-                                if !hasMarkedFirstBrainDelta {
-                                    hasMarkedFirstBrainDelta = true
-                                    LazyLatency.mark("brain-first-delta")
-                                }
-                                self?.handleStreamedReplyDisplayUpdate(displayText, source: source)
-                            }
-                        )
-                        fullResponseText = streamedReply.fullReplyText
-                        alreadySpokenReplyPrefix = streamedReply.alreadySpokenReplyPrefix
-                    } catch {
-                        if Task.isCancelled { throw CancellationError() }
-                        // Drop any sentences the streaming path already queued so
-                        // the fallback reply isn't spoken on top of them.
-                        elevenLabsTTSClient.stopPlayback()
-                        // If the local bridge is down (server stopped, model
-                        // unavailable), fall back to the Cloudflare worker chat
-                        // route so interactions still get an answer.
-                        print("⚠️ OpenCode bridge failed, falling back to worker chat: \(error)")
-                        BrainLog.line("chain: local serve failed (\(error)) — falling back to Cloudflare worker")
-                        LazyAnalytics.trackResponseError(error: "bridge: \(error.localizedDescription)")
+                        // Cloud fallback: the Cloudflare worker (the opencode
+                        // serve link that used to sit here was removed —
+                        // user decision). Ollama below has the last word.
                         didFailOverToWorker = true
 
                         let historyForAPI = conversationHistory.map { entry in
@@ -1916,6 +2152,8 @@ final class CompanionManager: ObservableObject {
                                 // measured.
                                 systemPrompt: offlineCompanionSystemPrompt,
                                 userPrompt: brainUserPrompt,
+                                queryClass: turnQueryClass,
+                                queryExcerpt: userMessageText,
                                 conversationHistoryPairs: historyForAPI,
                                 onSentenceReady: speakReply ? { [weak self] sentence in
                                     self?.handleEarlyReplySentence(sentence)
@@ -2030,49 +2268,30 @@ final class CompanionManager: ObservableObject {
                     // outcome instead of speaking/appending it late.
                     guard !Task.isCancelled else { return }
                 } else if let runGoal = agentRunGoal ?? computerUseGoal {
-                    // M5.2 — [AGENT:] (file/shell work) and [GUI:] (UI
-                    // clicking/typing) both execute through the unified tool
-                    // loop; UI-style goals keep the legacy per-step loop as
-                    // their keyless/direct-failure fallback inside
-                    // executeAgentRun. The pre-tag plan text already streamed
-                    // (spoken for voice, live bubble for typed) — now run the
-                    // work and deliver the outcome afterwards.
+                    // C8 — [AGENT:] / [GUI:] goals run as BACKGROUND agents:
+                    // the turn ends right here, the user can keep talking,
+                    // and the outcome arrives later (HUD card + sound; typed
+                    // → transcript entry in this conversation; voice → spoken
+                    // when Clicky is idle). Before C8 the turn held the
+                    // spinner for the whole run (up to 5 minutes).
                     let agentRunPlanText = spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    currentAgentRunPlanText = agentRunPlanText
-                    if speakReply {
-                        // M5.4 — voice doesn't speak run plans: drop any plan
-                        // sentences the streamer already queued (the prompt
-                        // enforces few-word plans, so little/no audio leaked);
-                        // typed chat keeps the plan line in its transcript.
-                        elevenLabsTTSClient.stopPlayback()
-                        // Spinner for the duration of the run.
-                        voiceState = .processing
-                    }
-                    let isUIStyleGoal = agentRunGoal == nil && computerUseGoal != nil
-                    let agentRunOutcome = await executeAgentRun(
+                    launchBackgroundAgent(
                         goal: runGoal,
-                        source: source,
-                        prefersComputerUseFallback: isUIStyleGoal
+                        planText: agentRunPlanText,
+                        operatesScreen: agentRunGoal == nil && computerUseGoal != nil,
+                        source: source
                     )
-                    // The run detached from cancellation — if a new
-                    // interaction interrupted it mid-run, drop the outcome
-                    // instead of speaking/appending it late.
-                    guard !Task.isCancelled else { return }
-
-                    let agentRunOutcomeLine = Self.agentRunOutcomeLine(agentRunOutcome)
-
-                    // Voice: the plan was already spoken — speak only the
-                    // outcome. Typed: one transcript entry carrying plan +
-                    // outcome (step lines stay out of the transcript).
                     if speakReply {
-                        spokenText = agentRunOutcomeLine
+                        // The few-word plan ("on it.") is the spoken
+                        // acknowledgement. When the streamer already queued
+                        // it, let it finish playing; otherwise say it now.
+                        spokenText = alreadySpokenReplyPrefix.isEmpty
+                            ? (agentRunPlanText.isEmpty ? "On it." : agentRunPlanText)
+                            : ""
                     } else {
-                        var agentRunReplySections: [String] = []
-                        if !agentRunPlanText.isEmpty {
-                            agentRunReplySections.append(agentRunPlanText)
-                        }
-                        agentRunReplySections.append(agentRunOutcomeLine)
-                        spokenText = agentRunReplySections.joined(separator: "\n\n")
+                        spokenText = agentRunPlanText.isEmpty
+                            ? "On it — I'll post the result here when it's done."
+                            : agentRunPlanText
                     }
                 } else {
                     // [DRAW:...] tags become hand-drawn annotations the overlay
@@ -2298,21 +2517,23 @@ final class CompanionManager: ObservableObject {
 
     // MARK: - Notch Chat Window
 
-    /// Toggles the notch chat sheet. Guarded by the same onboarding +
-    /// permissions gate that shows the pill, so the ctrl+cmd+a hotkey can't
-    /// open a broken sheet.
+    /// The chat hotkey (UI5): grows Home out of the notch, or tucks it back.
+    /// Guarded by the same onboarding + permissions gate that shows the
+    /// notch, so the hotkey can't open a broken Home.
+    /// S5 — pen mode on/off (ctrl+cmd+p, the peek's Draw button, Home's pen).
+    func toggleDrawMode() {
+        if !screenDrawMode.isActive {
+            notchChatManager.closeHome()
+        }
+        screenDrawMode.toggle()
+    }
+
     func toggleNotchChat() {
         let isNotchChatAvailable = hasCompletedOnboarding && allPermissionsGranted && !showOnboardingVideo
         guard isNotchChatAvailable else {
             return
         }
-        notchChatManager.toggle()
-    }
-
-    /// Pops the notch sheet's transcript into the resizable floating window
-    /// (the sheet stays open — HeyClicky's expand flow).
-    func expandNotchChatToWindow() {
-        chatWindowController.showChatWindow()
+        notchChatManager.toggleHome()
     }
 
     /// Keeps the notch pill in sync with onboarding/permission state.
@@ -2502,18 +2723,6 @@ final class CompanionManager: ObservableObject {
             screenNumber: screenNumber
         )
     }
-
-    // MARK: - Agent Run State (stored here; executed by +Runs.swift)
-
-    /// One-line plan of the agent run currently executing — the text that
-    /// streamed before the [AGENT:...] tag. Reused as the header of the
-    /// typed chat run console and the final transcript entry.
-    var currentAgentRunPlanText = ""
-
-    /// Step log of the current agent run, one line per tool call — shown
-    /// live in the typed chat bubble and appended to the final transcript
-    /// entry with the outcome.
-    var activeAgentRunProgressLines: [String] = []
 
     // MARK: - GUI Run State (stored here; executed by +Runs.swift)
 
@@ -2850,7 +3059,9 @@ final class CompanionManager: ObservableObject {
         riskConfirmationTimeoutTask?.cancel()
         let timeoutSource = pendingConfirmation.source
         riskConfirmationTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 45_000_000_000)
+            // S6 — 90 s (was 45): a read-back of a long draft plus the
+            // moment to answer by voice ran past 45 s and the ask expired.
+            try? await Task.sleep(nanoseconds: 90_000_000_000)
             guard !Task.isCancelled, let self else { return }
             guard self.pendingRiskConfirmation != nil else { return }
             print("🛑 Risk confirmation: no answer in 45s — cleared")
@@ -2919,20 +3130,17 @@ final class CompanionManager: ObservableObject {
             return await mailManager.sendDraft(draftID)
         case .run(let goal, let isUIStyleGoal, let planText, _, let parkedSource):
             print("🛑 Risk confirmation: yes — running goal: \(goal)")
-            if speakReply {
-                voiceState = .processing
-            }
-            let runOutcome = await executeAgentRun(
+            // C8 — confirmed runs go to the background like any other run;
+            // the yes gets an immediate acknowledgement.
+            launchBackgroundAgent(
                 goal: goal,
-                source: parkedSource,
-                prefersComputerUseFallback: isUIStyleGoal
+                planText: planText.trimmingCharacters(in: .whitespacesAndNewlines),
+                operatesScreen: isUIStyleGoal,
+                source: parkedSource
             )
-            let outcomeLine = Self.agentRunOutcomeLine(runOutcome)
-            if speakReply {
-                return outcomeLine
-            }
-            let trimmedPlanText = planText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmedPlanText.isEmpty ? outcomeLine : trimmedPlanText + "\n\n" + outcomeLine
+            return speakReply
+                ? "On it."
+                : "On it — I'll post the result here when it's done."
         }
     }
 
@@ -3159,14 +3367,22 @@ final class CompanionManager: ObservableObject {
         if let spaceIndex = invocationBody.firstIndex(of: " ") {
             let skillName = invocationBody[..<spaceIndex].lowercased()
             let trailingWords = invocationBody[spaceIndex...].trimmingCharacters(in: .whitespaces)
-            guard let matchedSkill = userSkills.first(where: { $0.name == skillName }) else { return nil }
+            guard let matchedSkill = userSkills.first(where: { $0.name == skillName }) else {
+                // M12 — an installed GitHub skill expands the same way, so
+                // "/" invokes every skill the user actually has.
+                guard let installedBody = importedSkills.first(where: { $0.name == skillName })?.body else { return nil }
+                return trailingWords.isEmpty ? installedBody : "\(installedBody) \(trailingWords)"
+            }
             return trailingWords.isEmpty
                 ? matchedSkill.promptText
                 : "\(matchedSkill.promptText) \(trailingWords)"
         }
 
         let skillName = invocationBody.lowercased()
-        return userSkills.first { $0.name == skillName }?.promptText
+        if let matchedSkill = userSkills.first(where: { $0.name == skillName }) {
+            return matchedSkill.promptText
+        }
+        return importedSkills.first(where: { $0.name == skillName })?.body
     }
 
     private func persistUserSkills() {

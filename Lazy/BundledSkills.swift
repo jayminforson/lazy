@@ -63,18 +63,34 @@ enum BundledSkills {
     /// 3) or keyword overlap with the description (1 each, 6+ letters).
     /// Keeps skills whose score ≥ 2 (a name alone, or two real keywords),
     /// top 2 by score. Pure string work — no brain call, no network.
+    /// Bundled skills whose body documents tools this app doesn't have.
+    /// The Hermes `spotify` skill drives Spotify through seven Web-API tools
+    /// (`spotify_search`, `spotify_playback`, …); injected into a turn it
+    /// taught the brain a toolset that doesn't exist here and pushed "play X"
+    /// asks into long GUI runs. Playback is the instant `[TASK:play <what>]`
+    /// path instead, so the body is never injected (it still lists in Home).
+    static let injectionExcludedNames: Set<String> = ["spotify"]
+
     static func matchingEntries(forMessage message: String) -> [Entry] {
+        matchingEntries(in: all, forMessage: message)
+    }
+
+    /// The same match over an arbitrary catalog — M12 hands this the bundled
+    /// + imported list so ONE matcher serves both stores.
+    ///
+    /// The name test used to build an `NSRegularExpression` per entry per
+    /// message (38 compilations on MainActor for every turn, and M4.5d
+    /// already named per-message regex compilation as a stall suspect). It
+    /// is now a plain scan with `\b` semantics written out explicitly:
+    /// identical behaviour, and at ~98 entries it stops being a cost worth
+    /// measuring.
+    static func matchingEntries(in entries: [Entry], forMessage message: String) -> [Entry] {
         let loweredMessage = message.lowercased()
         var scoredEntries: [(score: Int, entry: Entry)] = []
 
-        for entry in all {
+        for entry in entries where !injectionExcludedNames.contains(entry.name) {
             var score = 0
-            let escapedName = NSRegularExpression.escapedPattern(for: entry.name)
-            if let nameRegex = try? NSRegularExpression(pattern: "\\b\(escapedName)\\b"),
-               nameRegex.firstMatch(
-                   in: loweredMessage,
-                   range: NSRange(loweredMessage.startIndex..., in: loweredMessage)
-               ) != nil {
+            if containsWordBoundary(loweredMessage, name: entry.name.lowercased()) {
                 score += nameMatchScore
             }
 
@@ -100,6 +116,37 @@ enum BundledSkills {
             }
             .prefix(maximumMatchedSkillCount)
             .map { $0.entry }
+    }
+
+    /// `\b<name>\b` written out without a regex: a boundary is a position
+    /// where wordness changes, and `\w` means letter, digit or `_`. Start
+    /// and end of the haystack count as non-word, which is what makes the
+    /// boundary fire at the edges of a message. Behaviour is byte-identical
+    /// to the old `NSRegularExpression(pattern: "\\b…\\b")`.
+    private static func containsWordBoundary(_ haystack: String, name: String) -> Bool {
+        guard !name.isEmpty else { return false }
+        let nameStartsOnWord = isWordCharacter(name[name.startIndex])
+        let nameEndsOnWord = isWordCharacter(name[name.index(before: name.endIndex)])
+
+        var cursor = haystack.startIndex
+        while let range = haystack.range(of: name, range: cursor..<haystack.endIndex) {
+            let before = range.lowerBound == haystack.startIndex
+                ? nil
+                : haystack[haystack.index(before: range.lowerBound)]
+            let after = range.upperBound == haystack.endIndex
+                ? nil
+                : haystack[range.upperBound]
+            let leadingBoundary = (before.map { isWordCharacter($0) } ?? false) != nameStartsOnWord
+            let trailingBoundary = (after.map { isWordCharacter($0) } ?? false) != nameEndsOnWord
+            if leadingBoundary, trailingBoundary { return true }
+            // Strictly increasing each pass, so the scan always terminates.
+            cursor = haystack.index(after: range.lowerBound)
+        }
+        return false
+    }
+
+    private static func isWordCharacter(_ character: Character) -> Bool {
+        character.isLetter || character.isNumber || character == "_"
     }
 
     /// The "skill reference (name):" sections appended to the brain prompt

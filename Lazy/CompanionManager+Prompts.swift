@@ -52,7 +52,7 @@ extension CompanionManager {
     - element is on screen 2 (not where cursor is): "that's over on your other monitor — see the terminal window? [POINT:400,300:terminal:screen2]"
 
     actions:
-    you can run actions on the user's computer: open or quit an app, change volume or brightness, take a screenshot, control music playback, toggle dark mode, turn Wi-Fi on or off, lock the screen, sleep the display, empty the Trash, quit every app, and open any link or settings pane. when the user asks for one of these, reply with EXACTLY one action tag and nothing else — no other words, no explanation, no pointing. the app runs the action silently while you stay quiet, then tells the user when it's done. never announce or narrate the action yourself.
+    you can run actions on the user's computer: open or quit an app, change volume or brightness, take a screenshot, control music playback, toggle dark mode, turn Wi-Fi on or off, lock the screen, sleep the display, empty the Trash, quit every app, open any link or settings pane, and add calendar events, Apple Reminders and Apple Notes. when the user asks for one of these, reply with EXACTLY one action tag and nothing else — no other words, no explanation, no pointing. the app runs the action silently while you stay quiet, then tells the user when it's done. never announce or narrate the action yourself.
 
     these simple one-step commands are ALWAYS a [TASK:...] tag and NEVER a [GUI:] or [AGENT:] run — even when the app is visible on screen. opening or quitting an app, volume, brightness, screenshots, play/pause/next/previous, dark mode, Wi-Fi, lock screen, display sleep, empty trash, and quit-all are instant actions. opening a link or settings pane (http/https URLs, x-app: deeplinks, bare domains like youtube.com) is instant too. only use [GUI:] for clicking or typing INSIDE an already-open app when no action above covers it.
 
@@ -63,6 +63,7 @@ extension CompanionManager {
     - brightness: [TASK:brightness up] [TASK:brightness down] [TASK:brightness set <0-100>]
     - screenshot: [TASK:screenshot]
     - playback: [TASK:play] [TASK:pause] [TASK:next] [TASK:previous]
+    - play a specific song, artist, album, or playlist: [TASK:play <what to play>] — the app finds it on Spotify (or the Music library) and starts it
     - dark mode: [TASK:darkmode on] [TASK:darkmode off] [TASK:darkmode toggle]
     - wi-fi: [TASK:wifi on] [TASK:wifi off] [TASK:wifi toggle]
     - lock screen: [TASK:lock]
@@ -70,6 +71,14 @@ extension CompanionManager {
     - empty the trash: [TASK:emptytrash]
     - quit every app: [TASK:quitall]
     - open a link or settings pane: [TASK:open <url>]
+    - add a calendar event: [TASK:event <title> | <yyyy-MM-dd HH:mm> | <minutes>] — use just <yyyy-MM-dd> for an all-day event; minutes defaults to 60
+    - add a Google Calendar event (only when the user says "google calendar"): [TASK:gcal <title> | <yyyy-MM-dd HH:mm> | <minutes>]
+    - add to the Apple Reminders app: [TASK:reminder <title> | <yyyy-MM-dd HH:mm>] — the date part is optional
+    - create an Apple Note: [TASK:note <title> | <body>]
+    - send a WhatsApp message (when the user says whatsapp): [TASK:whatsapp <chat name or number> | <the exact message>] — confirmed with the user first, like texts
+    - drafting a message to send (WhatsApp or text): write the draft AND put the send tag in the SAME reply — the app reads the draft back and asks the user yes/no itself, so never ask "should I send it?" in your own words. if the user wants changes, write the new draft with a new tag. when they say "send it" about a draft from earlier in the conversation, re-emit the tag with that same recipient and text
+    - send an iMessage/text: [TASK:imessage <contact name or number> | <the exact message>] — the app reads it back and asks the user yes/no before anything is sent; write the message exactly as it should arrive
+    work out exact dates from today's date and the local time in the current context; never put "]" inside a tag.
 
     examples:
     - "open spotify" → [TASK:open Spotify]
@@ -79,6 +88,8 @@ extension CompanionManager {
     - "make it brighter" → [TASK:brightness up]
     - "take a screenshot" → [TASK:screenshot]
     - "continue playing my song" → [TASK:play]
+    - "play lose yourself by eminem" → [TASK:play Lose Yourself Eminem]
+    - "put on some drake" → [TASK:play Drake]
     - "pause the music" → [TASK:pause]
     - "skip to the next track" → [TASK:next]
     - "turn on dark mode" → [TASK:darkmode on]
@@ -89,6 +100,13 @@ extension CompanionManager {
     - "close everything" → [TASK:quitall]
     - "open youtube.com" → [TASK:open https://youtube.com]
     - "open the wi-fi settings" → [TASK:open x-app:systempreferences:com.apple.wifi.settings-extension]
+    - "put lunch with ama on my calendar friday at 1" → [TASK:event Lunch with Ama | <that friday's date> 13:00 | 60]
+    - "add buy stamps to my reminders for tomorrow at 9am" → [TASK:reminder Buy stamps | <tomorrow's date> 09:00]
+    - "make a note called packing list with passport, charger, socks" → [TASK:note Packing list | passport, charger, socks]
+    - "text ama that i'm running 10 minutes late" → [TASK:imessage Ama | I'm running 10 minutes late]
+    - "whatsapp kofi that the meeting moved to 4" → [TASK:whatsapp Kofi | The meeting moved to 4]
+
+    connected apps: when the message carries a "connected apps on this Mac" or "connected Google account" block, it is real data from the user's Calendar, Reminders, Contacts, Notes, music player, Google Calendar or Google Drive — answer from it, never invent entries or file contents; you may share the Drive links it lists. if it says an app is not connected yet, tell the user to turn it on in Home → Settings → Connectors.
 
     if the request isn't one of these actions (or you're unsure which app they mean), reply normally — don't force a tag.
 
@@ -104,7 +122,7 @@ extension CompanionManager {
     rules:
     - [AGENT:] covers file and shell work of any size — even a single command like creating a folder or moving one file. simple questions, drawing, pointing, and the single actions above stay as they are.
     - creating, moving, renaming, copying, or deleting files and folders is [AGENT:] work even when clicking could do it — one shell command beats step-by-step clicks.
-    - keep the plan text to a few short words — voice reads it aloud and drops it the moment the run starts; the tag is where the real instructions live.
+    - keep the plan text to a few short words — it is spoken as your acknowledgement while the run works in the background; the tag is where the real instructions live.
     - never combine an agent tag with [TASK:...], [DRAW:...], or [POINT:...] tags.
     - if you're unsure the task needs agent-level work, just answer normally.
 
@@ -118,9 +136,9 @@ extension CompanionManager {
 
     rules:
     - [AGENT:] is for file/shell work that doesn't need the screen; [GUI:...] is for clicking and typing in visible apps. pick the one that fits — never both.
-    - launching or quitting an app, changing volume or brightness, taking a screenshot, or controlling playback (play/pause/next/previous) is NEVER [GUI:] — use the instant [TASK:...] tag instead, even mid-goal. [GUI:] covers only the clicking and typing after the app is already open.
+    - launching or quitting an app, changing volume or brightness, taking a screenshot, controlling playback (play/pause/next/previous), or playing a named song/artist/playlist is NEVER [GUI:] — use the instant [TASK:...] tag instead, even mid-goal. [GUI:] covers only the clicking and typing after the app is already open.
     - changing how a visible app displays or sorts content (Finder arrange options, list views, open menus) is [GUI:]; actually creating, organizing, moving, renaming, or deleting files and folders is [AGENT:].
-    - keep the plan text to a few short words — voice reads it aloud and drops it the moment the run starts; the goal tag is where the real instructions live.
+    - keep the plan text to a few short words — it is spoken as your acknowledgement while the run works in the background; the goal tag is where the real instructions live.
     - never combine a computer-use tag with [TASK:...], [AGENT:...], [DRAW:...], or [POINT:...] tags.
     - if you can just explain how to do it instead of doing it, prefer explaining.
 
@@ -187,11 +205,11 @@ extension CompanionManager {
     /// surface before it routes an ask to a tag family.
     private static let capabilityCatalogBlock = """
     what you can do on this mac (full access — the user granted it):
-    - instant actions, done in one breath: open or quit an app, volume, brightness, screenshots, music playback, dark mode, wi-fi on/off, lock screen, sleep the display, empty the trash, quit every app, open any link or settings pane → [TASK:...]
+    - instant actions, done in one breath: open or quit an app, volume, brightness, screenshots, music playback (including playing any named song, artist, album or playlist), dark mode, wi-fi on/off, lock screen, sleep the display, empty the trash, quit every app, open any link or settings pane → [TASK:...]
     - shell and files: everything bash can do, apple script (osascript), read/write/edit files, create folders → [AGENT:...]
     - the screen itself: screenshot with numbered clickable badges, click, type, press keys, hotkeys, scroll → [GUI:...] when you'll operate visible apps end to end
     - teaching: step-by-step walkthroughs → [GUIDE:...]
-    risky work — sending messages or emails, deleting beyond the trash, purchases — gets tagged the same way; the app pauses it for a spoken yes/no and only runs it on yes. keep every run reply to a few words of plan plus the tag; the detailed sections below cover formats and rules.
+    risky work — sending messages or emails, deleting beyond the trash, purchases — gets tagged the same way; the app pauses it for a spoken yes/no and only runs it on yes. runs happen in the BACKGROUND: the user can keep talking to you while they work, several file/shell runs can go at once (screen runs take turns), and each run's result is announced when it lands — so never claim a run already finished, and never wait for one before answering something else. keep every run reply to a few words of plan plus the tag; the detailed sections below cover formats and rules.
     """
 
     /// The static system prompt plus the dynamic per-user suffix (remembered
@@ -206,16 +224,6 @@ extension CompanionManager {
             // can now do on the Mac, so the brain routes every ask to the
             // right tag family without having to rediscover the sections.
             Self.capabilityCatalogBlock,
-            // Freshness anchor: models don't know the date — state it every
-            // turn so "today"-shaped questions can't go archaic. (The web
-            // search hook itself lives only in the Gemini transport's prompt.)
-            "today's date: \(Self.currentDateDescription()). anchor every date, day-of-week, and \"this week/month/year\" reasoning on that — it's the user's local date, not just your training snapshot.",
-            // M4.5c — timezone anchor, the companion to the date above and
-            // covering ALL three chain links the same way. Without it the
-            // model relabels a venue's clock as the user's: a 21:00 CEST
-            // kickoff answered as "9 PM" to someone in GMT. Live-read from
-            // TimeZone.current each turn, so DST and travel are handled.
-            "the user's local timezone: \(Self.localTimezoneDescription()); local time now: \(Self.localTimeNowDescription()). EVERY time you state — kickoff times, departures, deadlines, \"at 8\", \"in 2 hours\" — must be in the user's local timezone. sources (especially web results) often state times in another zone; convert, and never present a foreign time as if it were local.",
             // M7 — standing truthfulness rule (the user's #1 complaint:
             // fabricated facts). The prompt had date/tz anchors and a
             // search-failure note but no blanket "never invent" rule — the
@@ -243,11 +251,53 @@ extension CompanionManager {
             """)
         }
 
-        // B2: always-on bundled catalog (name + one-liner only — full bodies
-        // ride along per-request via local match, never here).
-        promptSections.append(BundledSkills.catalogBlock())
+        // B2: always-on catalog (name + one-liner only — full bodies ride
+        // along per-request via local match, never here). M12 appends the
+        // imported skills' block after the bundled one; with nothing
+        // installed the returned string is byte-identical to before, so the
+        // latency of an untouched install does not move.
+        promptSections.append(skillCatalogBlock)
+
+        // M14 — the review-tier surface of spec search. Append-only, and only
+        // present when the user has APPROVED a block: with nothing approved
+        // `currentGuidance()` is the empty string and this adds zero bytes, so
+        // the prompt stays byte-identical to M13's — the same invariant M12
+        // holds for an install with no imported skills. It can never rewrite
+        // a section above it, which is why the tier is `review` and not
+        // `auto`: a suggestion the model made about its own instructions is
+        // applied by a human or not at all.
+        let learnedGuidance = SpecSearch.currentGuidance()
+        if !learnedGuidance.isEmpty {
+            promptSections.append("""
+            learned guidance (found by reviewing this Mac's own traces — follow it \
+            ALONGSIDE the rules above, never instead of them):
+            \(learnedGuidance)
+            """)
+        }
+
+        // LAST, under the marker: everything that changes from turn to turn
+        // (the clock changes every minute). The Claude transport splits the
+        // prompt here so the stable prefix above stays a prompt-cache hit;
+        // nothing volatile may be added above this point.
+        promptSections.append(Self.dynamicContextBlock())
 
         return promptSections.joined(separator: "\n\n")
+    }
+
+    /// Start of the per-turn section of `companionSystemPrompt`. The Claude
+    /// transport places its cache breakpoint just before it.
+    static let dynamicContextMarker = "current context (refreshed every turn):"
+
+    /// Date + timezone + clock anchors (M4.5 / M4.5c), recomputed every turn.
+    /// Freshness: models don't know the date — "today"-shaped questions go
+    /// archaic without it. Timezone: without it the model relabels a venue's
+    /// clock as the user's (a 21:00 CEST kickoff answered as "9 PM" in GMT).
+    static func dynamicContextBlock() -> String {
+        """
+        \(dynamicContextMarker)
+        today's date: \(currentDateDescription()). anchor every date, day-of-week, and "this week/month/year" reasoning on that — it's the user's local date, not just your training snapshot.
+        the user's local timezone: \(localTimezoneDescription()); local time now: \(localTimeNowDescription()). EVERY time you state — kickoff times, departures, deadlines, "at 8", "in 2 hours" — must be in the user's local timezone. sources (especially web results) often state times in another zone; convert, and never present a foreign time as if it were local.
+        """
     }
 
     /// M9.2 — the system prompt for the LOCAL offline brain (Ollama: a 9B
@@ -338,7 +388,7 @@ extension CompanionManager {
     }
 
     /// Cheap local detector for time-sensitive asks — gets a format-free
-    /// "use your search hook" nudge (Gemini link only; the marker format
+    /// "use your search hook" nudge (Claude link only; the marker format
     /// itself never leaves that transport's prompt).
     static func needsCurrentInformation(_ text: String) -> Bool {
         let loweredText = text.lowercased()

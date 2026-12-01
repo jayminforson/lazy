@@ -3,8 +3,8 @@
 //  Clicky
 //
 //  M6.2 — 1–2 sentence board summaries, ported from Lazy's
-//  mailschool.generate_summary: Gemini fast model when a key exists (Lazy's
-//  local-LLM slot → Clicky's free-tier fast model), extractive fallback on
+//  mailschool.generate_summary: Claude fast model when a key exists (Lazy's
+//  local-LLM slot → Clicky's fast tier, C3), extractive fallback on
 //  any failure. Results are cached in message.summary by MailManager — one
 //  summary per message, ever.
 //
@@ -16,22 +16,23 @@ enum MailSummarizer {
     /// Summarize one message. `meeting` is reused so the extracted
     /// date/time/link can be appended even when the model omits them.
     static func summarize(subject: String, body: String, meeting: MailClassifier.MeetingDetails) async -> String {
-        if let text = await geminiSummary(subject: subject, body: body, meeting: meeting) {
+        if let text = await claudeSummary(subject: subject, body: body, meeting: meeting) {
             return text
         }
         return MailClassifier.extractiveSummary(body: body, meeting: meeting)
     }
 
-    // MARK: - Gemini fast model (strict $0 free tier, key already on disk)
+    // MARK: - Claude fast model (fast tier, key already on disk)
 
-    private static func geminiSummary(subject: String, body: String, meeting: MailClassifier.MeetingDetails) async -> String? {
-        let apiKey = GeminiBrainTransport.loadAPIKey()
-        guard !apiKey.isEmpty, let url = URL(string: GeminiBrainTransport.chatCompletionsEndpoint) else { return nil }
+    private static func claudeSummary(subject: String, body: String, meeting: MailClassifier.MeetingDetails) async -> String? {
+        let apiKey = ClaudeBrainTransport.loadAPIKey()
+        guard !apiKey.isEmpty, let url = URL(string: ClaudeBrainTransport.messagesEndpoint) else { return nil }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 15
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        request.setValue(ClaudeBrainTransport.anthropicVersion, forHTTPHeaderField: "anthropic-version")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
         // Lazy's make_summary_prompt, verbatim in spirit.
@@ -50,11 +51,11 @@ enum MailSummarizer {
         Summary:
         """
         let payload: [String: Any] = [
-            "model": GeminiBrainTransport.modelID(for: "fast"),
+            "model": ClaudeBrainTransport.modelID(for: "fast"),
             "max_tokens": 60,
             "temperature": 0.2,
+            "system": "You are a concise email summarizer. Reply with only the summary.",
             "messages": [
-                ["role": "system", "content": "You are a concise email summarizer. Reply with only the summary."],
                 ["role": "user", "content": userPrompt]
             ]
         ]
@@ -64,9 +65,13 @@ enum MailSummarizer {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let choices = json["choices"] as? [[String: Any]],
-                  let content = (choices.first?["message"] as? [String: Any])?["content"] as? String
+                  let blocks = json["content"] as? [[String: Any]]
             else { return nil }
+            // Claude's Messages API returns content blocks, not a bare string.
+            let content = blocks
+                .filter { ($0["type"] as? String) == "text" }
+                .compactMap { $0["text"] as? String }
+                .joined(separator: "\n")
 
             var text = content
                 .replacingOccurrences(of: "Summary:", with: "")

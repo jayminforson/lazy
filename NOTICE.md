@@ -27,6 +27,23 @@ Home → Skills.
 
 ---
 
+## Skills installed from GitHub (M12)
+
+Skills the user installs at runtime from a public GitHub repository are
+**not** vendored by this project. Each one keeps the `license` field from
+its own `SKILL.md` frontmatter, shown as a chip next to the skill name on
+Home → Skills and written into the mirrored file at
+`Application Support/com.yourcompany.leanring-buddy/skills/imported/`.
+
+The app follows the [Agent Skills specification](https://agentskills.io/specification)
+(`SKILL.md` with YAML frontmatter), the same open standard OpenJarvis
+adopts, so any conforming repository can be installed with
+`owner/repo`. Installation is keyless — it uses only the public GitHub API
+and `raw.githubusercontent.com` — and importing a skill never changes its
+license or claims ownership of it.
+
+---
+
 ## Sticky board handwriting font
 
 `Clicky/PatrickHand-Regular.ttf` — **Patrick Hand** by FFFFFF Typeworks,

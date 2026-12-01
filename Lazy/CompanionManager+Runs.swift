@@ -39,7 +39,12 @@ extension CompanionManager {
     - screenshot — capture the cursor screen with amber numbered badges on clickable elements; the result gives pixel dimensions and a legend (badge index → label + coordinates)
     - ui — click (x,y in screenshot pixels), click_element (badge index — prefer it when a badge matches; it works on background windows), type, key, hotkey, scroll
     - wait — pause so the UI can settle
+    - ask_user — ask the user one short question and wait for the answer
     rules:
+    - you run in the background while the user does other things. ask_user only when you truly can't continue without something only they know, or right before an irreversible step they didn't clearly ask for — never to ask permission for what they already asked, and do every part that doesn't depend on the answer first.
+    - take the most direct route: shell commands, AppleScript (app dictionaries, `open -a`, URL schemes and deep links) and file tools first; operate the screen only when nothing else can do the job. one command beats ten clicks.
+    - be economical: batch related shell work into one command, don't re-screenshot when nothing changed, and verify once at the end rather than after every step.
+    - spotify: `tell application "Spotify" to play track "spotify:track:<id>"` plays any track/album/playlist URI directly; `open "spotify:search:<words>"` opens its search page.
     - for clicking or typing through visible apps: screenshot first, then act; badge indices refresh on every screenshot — re-screenshot when an index goes stale
     - coordinates are screenshot pixels from your latest screenshot, origin top-left
     - after a click that opens something, take another screenshot (or wait) before acting again
@@ -47,21 +52,35 @@ extension CompanionManager {
     - when the task is done (verify with a screenshot when unsure), reply with ONE short sentence summarizing what you did — it gets spoken aloud to the user
     """
 
-    /// Executes a [AGENT:...] run (and, with `prefersComputerUseFallback`,
-    /// a [GUI:] run): unified direct Gemini tool loop first — file/shell
+    /// Executes a [AGENT:...] run (and, with `operatesScreen`,
+    /// a [GUI:] run): unified direct Claude tool loop first — file/shell
     /// tools plus screenshot/ui/osascript/wait — streaming tool-call
     /// progress into the typed chat console (voice stays quiet apart from
     /// periodic still-working beats), then the outcome. Caps: 30 tool calls
-    /// / 5 minutes; user cancellation stops the run. UI-style goals fall
-    /// back to the legacy per-step computer-use loop when the direct path
-    /// can't run (no Gemini key / failed before any tool), since the serve
-    /// fallback has no UI tools.
-    func executeAgentRun(goal: String, source: ReplySource, prefersComputerUseFallback: Bool = false) async -> OpenCodeChatClient.AgentRunOutcome {
-        isAgentRunActive = true
-        activeAgentRunProgressLines = []
-        activeStepIndexedElements = []
-        activeStepScreenshotCapture = nil
-        defer { isAgentRunActive = false }
+    /// / 5 minutes; user cancellation stops the run. The Claude loop is the
+    /// only run brain (the opencode serve fallback and the legacy click loop
+    /// it drove were removed): no key or a pre-tool failure ends the run
+    /// with an honest outcome line.
+    func executeAgentRun(
+        goal: String,
+        source: ReplySource,
+        operatesScreen: Bool = false,
+        runID: UUID? = nil
+    ) async -> AgentRunOutcome {
+        // C8 — runs execute in the background, several at once, so nothing
+        // here touches turn-level state (voice state, the busy flag, the
+        // "still working" beats are gone — the HUD shows progress). Only a
+        // screen-operating run resets the shared AX/screenshot state, and
+        // those are serialized by BackgroundAgentManager.
+        if operatesScreen {
+            activeStepIndexedElements = []
+            activeStepScreenshotCapture = nil
+        }
+        var progressLineCount = 0
+        let reportProgress: (String) -> Void = { [weak self] progressLine in
+            progressLineCount += 1
+            self?.handleAgentRunProgressLine(progressLine, runID: runID)
+        }
 
         let agentRunSourceLabel = source == .voice ? "voice" : "typed"
         LazyAnalytics.trackAgentRunStarted(source: agentRunSourceLabel)
@@ -73,81 +92,69 @@ extension CompanionManager {
         // trace of why — outcome failures never reached any log).
         BrainLog.line("run: started (\(agentRunSourceLabel)) — \(String(goal.prefix(160)))")
 
-        // Voice: a quiet "still working on it" beat every ~30s so a long
-        // run doesn't feel wedged — typed already sees live step lines.
-        var stillWorkingBeatsTask: Task<Void, Never>?
-        if source == .voice {
-            stillWorkingBeatsTask = Task { [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 30_000_000_000)
-                    guard !Task.isCancelled, let self, self.isAgentRunActive else { return }
-                    self.voiceState = .responding
-                    if self.replyNeedsSystemVoiceFallback || self.isElevenLabsVoiceDisabledToday {
-                        self.speakViaSystemVoice("still working on it.")
-                    } else {
-                        try? await self.elevenLabsTTSClient.speakText("still working on it.")
-                    }
-                    guard !Task.isCancelled, self.isAgentRunActive else { return }
-                    self.voiceState = .processing
-                }
-            }
-        }
-        defer { stillWorkingBeatsTask?.cancel() }
-
         do {
             // Per-turn tool approval for either path (M5: unified tool set
             // when the direct loop can run, else the serve set) — printed
             // once, caps enforced separately.
-            if GeminiBrainTransport.loadAPIKey().isEmpty {
-                print(ToolGate.agentTurnApprovalLogLine)
-            } else {
+            if !ClaudeBrainTransport.loadAPIKey().isEmpty {
                 print(ToolGate.unifiedTurnApprovalLogLine)
             }
-            // Direct Gemini function-calling loop first (key present); nil =
-            // fall-through: legacy computer-use for UI goals, serve
-            // `runAgentTask` otherwise. Once the direct path lands its first
+            // Direct Claude tool-use loop (the only run brain); nil = no key
+            // or it failed before any tool. Once it lands its first
             // assistant message it owns the run, so side effects never
             // execute twice.
-            let agentRunOutcome: OpenCodeChatClient.AgentRunOutcome
-            if let directAgentOutcome = try await GeminiAgentToolLoop.run(
+            let agentRunOutcome: AgentRunOutcome
+            // Operating apps on screen ([GUI:] goals) always runs on the smart
+            // tier, whatever the chat setting — reading screenshots and
+            // picking the right control is exactly where the fast tier fails
+            // (brain.log 2026-11-27: two "play this song in Spotify" runs on
+            // Haiku burned 17 and 19 tool calls and never finished). Pip's
+            // deliberate fast-only identity is the one exception. Shell/file
+            // [AGENT:] runs keep the normal tier.
+            let runTier: String
+            if operatesScreen, activePersonaID != LazyPersona.pipID {
+                runTier = "smart"
+                BrainLog.line("route: smart · GUI run (screen operation always uses the smart tier)")
+            } else {
+                runTier = resolvedModelChoice(for: goal, isRun: true)
+            }
+            if let directAgentOutcome = try await ClaudeAgentToolLoop.run(
                 goal: goal,
                 systemPrompt: Self.agentRunSystemPrompt,
-                semanticModelChoice: effectiveSemanticModelChoice,
+                semanticModelChoice: runTier,
                 maximumToolCallCount: Self.maximumAgentRunToolCallCount,
                 maximumDurationInSeconds: Self.maximumAgentRunDurationInSeconds,
                 uiToolHandler: { [weak self] toolName, argumentsJSON in
                     guard let self else { return (text: "error: companion is gone", imageData: nil) }
+                    if toolName == "ask_user" {
+                        return (text: await self.askUserForBackgroundAgent(runID: runID, argumentsJSON: argumentsJSON), imageData: nil)
+                    }
                     return await self.executeUnifiedUITool(name: toolName, argumentsJSON: argumentsJSON)
                 },
-                onToolProgress: { [weak self] progressLine in
-                    self?.handleAgentRunProgressLine(progressLine, source: source)
-                }
+                onToolProgress: reportProgress
             ) {
                 agentRunOutcome = directAgentOutcome
-            } else if prefersComputerUseFallback {
-                // No key / direct failed before any tool: a UI goal goes to
-                // the legacy per-step loop (serve runComputerUseStep does
-                // the clicking) — its outcome line is the user-facing result.
-                print("🤖 Agent run: falling back to the legacy computer-use loop (direct path unavailable)")
-                BrainLog.line("run: direct Gemini loop unavailable — legacy computer-use loop (keyless fallback)")
-                let legacyOutcomeLine = await executeComputerUseRun(goal: goal, source: source)
-                agentRunOutcome = OpenCodeChatClient.AgentRunOutcome(
-                    finalSummaryText: legacyOutcomeLine,
-                    toolCallCount: activeAgentRunProgressLines.count,
+            } else if ClaudeBrainTransport.loadAPIKey().isEmpty {
+                // Runs need the Claude brain: the opencode serve link and the
+                // legacy click loop it drove were removed (user decision).
+                BrainLog.line("run: no Claude key — runs need the Claude brain")
+                agentRunOutcome = AgentRunOutcome(
+                    finalSummaryText: "",
+                    toolCallCount: 0,
                     didStopEarly: false,
                     earlyStopReason: nil,
-                    failureDescription: nil
+                    failureDescription: "I need my Claude key to do that — add it, then ask me again"
                 )
             } else {
-                agentRunOutcome = try await openCodeChatClient.runAgentTask(
-                    goal: goal,
-                    systemPrompt: Self.agentRunSystemPrompt,
-                    semanticModelChoice: effectiveSemanticModelChoice,
-                    maximumToolCallCount: Self.maximumAgentRunToolCallCount,
-                    maximumDurationInSeconds: Self.maximumAgentRunDurationInSeconds,
-                    onToolProgress: { [weak self] progressLine in
-                        self?.handleAgentRunProgressLine(progressLine, source: source)
-                    }
+                // The key exists but the direct loop failed before its first
+                // tool (network, overload) — there is no other run brain.
+                BrainLog.line("run: direct Claude loop failed before its first tool — no fallback run brain")
+                agentRunOutcome = AgentRunOutcome(
+                    finalSummaryText: "",
+                    toolCallCount: 0,
+                    didStopEarly: false,
+                    earlyStopReason: nil,
+                    failureDescription: "couldn't reach my brain to do that — try again in a moment"
                 )
             }
             let agentRunDurationMilliseconds = Int(Date().timeIntervalSince(agentRunStartDate) * 1000)
@@ -175,10 +182,10 @@ extension CompanionManager {
             // message, Stop button) — the client already aborted it
             // server-side so bash stopped too.
             LazyAnalytics.trackAgentRunAborted(reason: "cancelled")
-            BrainLog.line("run: cancelled after \(activeAgentRunProgressLines.count) tool call(s)")
-            return OpenCodeChatClient.AgentRunOutcome(
+            BrainLog.line("run: cancelled after \(progressLineCount) tool call(s)")
+            return AgentRunOutcome(
                 finalSummaryText: "",
-                toolCallCount: activeAgentRunProgressLines.count,
+                toolCallCount: progressLineCount,
                 didStopEarly: true,
                 earlyStopReason: "cancelled",
                 failureDescription: nil
@@ -187,10 +194,10 @@ extension CompanionManager {
             LazyAnalytics.trackAgentRunAborted(reason: "error")
             LazyAnalytics.trackResponseError(error: "agent: \(error.localizedDescription)")
             recordLastError("agent run failed — \(String(error.localizedDescription.prefix(160)))")
-            BrainLog.line("run: threw after \(activeAgentRunProgressLines.count) tool call(s) — \(String(error.localizedDescription.prefix(300)))")
-            return OpenCodeChatClient.AgentRunOutcome(
+            BrainLog.line("run: threw after \(progressLineCount) tool call(s) — \(String(error.localizedDescription.prefix(300)))")
+            return AgentRunOutcome(
                 finalSummaryText: "",
-                toolCallCount: activeAgentRunProgressLines.count,
+                toolCallCount: progressLineCount,
                 didStopEarly: false,
                 earlyStopReason: nil,
                 failureDescription: error.localizedDescription
@@ -201,7 +208,7 @@ extension CompanionManager {
     /// One user-facing outcome line from a run outcome (failure / early
     /// stop / summary) — shared by respond's run branch and the M5.3
     /// confirmation path so both word it identically.
-    static func agentRunOutcomeLine(_ agentRunOutcome: OpenCodeChatClient.AgentRunOutcome) -> String {
+    static func agentRunOutcomeLine(_ agentRunOutcome: AgentRunOutcome) -> String {
         if let failureDescription = agentRunOutcome.failureDescription {
             return "The agent run failed: \(failureDescription)"
         }
@@ -219,27 +226,209 @@ extension CompanionManager {
     /// array (feeds caps, stop detection, and outcome step counts) and logged
     /// to the console — but never shown in the chat bubble or transcript
     /// (locked UX: runs display plan + outcome only).
-    private func handleAgentRunProgressLine(_ progressLine: String, source: ReplySource) {
-        activeAgentRunProgressLines.append(progressLine)
+    private func handleAgentRunProgressLine(_ progressLine: String, runID: UUID?) {
+        if let runID {
+            backgroundAgentManager.noteProgress(progressLine, for: runID)
+        }
         print("🤖 Agent run: \(progressLine)")
     }
 
     /// Cancels the in-flight agent run (Stop button, "stop" voice command,
-    /// or a new interaction). Cancelling the response task propagates into
-    /// `runAgentTask`, which aborts the run server-side so bash stops too.
-    /// Also cancels in-flight computer-use runs (the loop stops at its next
-    /// step boundary).
+    /// or a new interaction). Cancelling propagates into the Claude tool
+    /// loop, which stops at its next tool boundary.
     func cancelActiveAgentRun() {
         guard isAgentRunActive else { return }
-        currentResponseTask?.cancel()
-        elevenLabsTTSClient.stopPlayback()
-        isAgentRunActive = false
-        chatIsResponding = false
-        chatStreamingReplyText = ""
-        if voiceState == .processing || voiceState == .responding {
-            voiceState = .idle
+        backgroundAgentManager.stopAll()
+        print("🤖 Agent runs stopped by user")
+    }
+
+    // MARK: - C8 Background agents
+
+    /// Wires the scheduler to the run engine and the delivery path, and
+    /// starts the HUD. Called once from `start()`.
+    func configureBackgroundAgents() {
+        backgroundAgentManager.executeRun = { [weak self] run in
+            guard let self else {
+                return AgentRunOutcome(
+                    finalSummaryText: "",
+                    toolCallCount: 0,
+                    didStopEarly: false,
+                    earlyStopReason: nil,
+                    failureDescription: "the companion is gone"
+                )
+            }
+            return await self.executeAgentRun(
+                goal: run.goal,
+                source: run.source,
+                operatesScreen: run.operatesScreen,
+                runID: run.id
+            )
         }
-        print("🤖 Agent run cancelled by user")
+        backgroundAgentManager.onRunFinished = { [weak self] run in
+            self?.deliverBackgroundAgentOutcome(run)
+        }
+        backgroundAgentManager.onRunNeedsInput = { [weak self] run in
+            self?.deliverBackgroundAgentQuestion(run)
+        }
+        backgroundAgentManager.onActiveRunCountChanged = { [weak self] activeRunCount in
+            self?.isAgentRunActive = activeRunCount > 0
+        }
+        agentHUD.startObserving()
+    }
+
+    /// UI3 — wires the morning task cards: the planner's context, Do it →
+    /// background agent, Adjust → the chat with the job pre-filled.
+    func configureTaskSuggestions() {
+        taskSuggestionsManager.contextProvider = { [weak self] in
+            self?.taskSuggestionContext() ?? ""
+        }
+        taskSuggestionsManager.onDoIt = { [weak self] suggestion in
+            BrainLog.line("suggestions: do it — \(suggestion.title.prefix(80))")
+            self?.launchBackgroundAgent(
+                goal: suggestion.goal,
+                planText: suggestion.title,
+                operatesScreen: suggestion.operatesScreen,
+                source: .typed
+            )
+        }
+        taskSuggestionsManager.onAdjust = { [weak self] suggestion in
+            guard let self else { return }
+            BrainLog.line("suggestions: adjust — \(suggestion.title.prefix(80))")
+            self.composerDraftRequest = "Do this, but change it first — \(suggestion.title) (\(suggestion.goal)). Change: "
+            self.notchChatManager.openHomeChat()
+        }
+        proactiveEngine.onMorningWindowOpen = { [weak self] in
+            self?.taskSuggestionsManager.morningWindowOpened()
+        }
+        taskSuggestionsPanel.startObserving()
+    }
+
+    /// What the planner may ground jobs in: today's date, recent mail, the
+    /// sticky board and overdue routines. Nothing else leaves the Mac.
+    private func taskSuggestionContext() -> String {
+        var sections = ["today: \(Self.currentDateDescription()), \(Self.localTimeNowDescription())."]
+        if let mailBlock = mailManager.mailAwarenessBlock() {
+            sections.append(mailBlock)
+        }
+        let todoLines = mailManager.boardTodos().prefix(10).map { "- \($0.title)" }
+        if !todoLines.isEmpty {
+            sections.append("open todos on the user's sticky board:\n" + todoLines.joined(separator: "\n"))
+        }
+        let reminderLines = mailManager.boardReminders().prefix(10).map { "- \($0.title)" }
+        if !reminderLines.isEmpty {
+            sections.append("reminders on the board:\n" + reminderLines.joined(separator: "\n"))
+        }
+        let overdueRoutineLines = proactiveEngine.routines
+            .filter { $0.isOverdue() }
+            .prefix(5)
+            .map { "- \($0.name) (was due \($0.overdueLabel()))" }
+        if !overdueRoutineLines.isEmpty {
+            sections.append("overdue routines:\n" + overdueRoutineLines.joined(separator: "\n"))
+        }
+        // Only the date line means there's nothing to ground a job in.
+        return sections.count > 1 ? sections.joined(separator: "\n\n") : ""
+    }
+
+    /// Hands a run to the scheduler, tied to the conversation it came from.
+    func launchBackgroundAgent(goal: String, planText: String, operatesScreen: Bool, source: ReplySource) {
+        backgroundAgentManager.launch(
+            goal: goal,
+            planText: planText,
+            operatesScreen: operatesScreen,
+            source: source,
+            conversationID: currentTurnConversationID ?? activeConversationID
+        )
+    }
+
+    /// Delivers a finished run: typed runs post their outcome into the
+    /// conversation they came from; voice runs speak it as soon as Clicky
+    /// is idle (never over the user or over another reply). A run the user
+    /// stopped says nothing — they already know.
+    func deliverBackgroundAgentOutcome(_ run: BackgroundAgentRun) {
+        guard run.status != .stopped else { return }
+        switch run.source {
+        case .typed:
+            appendChatMessage(role: .assistant, text: run.outcomeLine, toConversation: run.conversationID)
+        case .voice:
+            pendingAgentAnnouncements.append(run.outcomeLine)
+            speakPendingAgentAnnouncementsWhenIdle()
+        case .scheduled:
+            break
+        }
+    }
+
+    /// The ask_user tool: pauses the run on its question (HUD card turns
+    /// amber, "Ping"), delivers the question the way the run was launched
+    /// (typed → into its chat; voice → spoken when Clicky is idle), and
+    /// waits for the user's next message to answer it (routed in
+    /// `respond()`, right after the risk-gate yes/no).
+    func askUserForBackgroundAgent(runID: UUID?, argumentsJSON: String) async -> String {
+        let arguments = (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8))) as? [String: Any]
+        let question = (arguments?["question"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let runID, !question.isEmpty else {
+            return "(ask_user needs a question — choose the safest sensible option, or stop and explain what you need)"
+        }
+        return await backgroundAgentManager.waitForAnswer(runID: runID, question: question)
+    }
+
+    /// Puts a paused run's question in front of the user.
+    func deliverBackgroundAgentQuestion(_ run: BackgroundAgentRun) {
+        guard let question = run.pendingQuestion else { return }
+        switch run.source {
+        case .typed:
+            appendChatMessage(
+                role: .assistant,
+                text: "Question while working on \"\(run.title)\": \(question)",
+                toConversation: run.conversationID
+            )
+        case .voice:
+            pendingAgentAnnouncements.append(question)
+            speakPendingAgentAnnouncementsWhenIdle()
+        case .scheduled:
+            break
+        }
+    }
+
+    /// True while Clicky is listening, thinking, talking, or mid-typed-reply.
+    private var isCompanionBusy: Bool {
+        voiceState != .idle
+            || chatIsResponding
+            || buddyDictationManager.isDictationInProgress
+            || elevenLabsTTSClient.isPlaying
+    }
+
+    private static let agentAnnouncementWaitLimitInSeconds: TimeInterval = 120
+
+    private func speakPendingAgentAnnouncementsWhenIdle() {
+        guard agentAnnouncementTask == nil else { return }
+        agentAnnouncementTask = Task { [weak self] in
+            let waitStartedAt = Date()
+            while let self, !self.pendingAgentAnnouncements.isEmpty {
+                if self.isCompanionBusy {
+                    // Busy for too long: the HUD card still carries the
+                    // outcome, so stale announcements are dropped, not
+                    // blurted out minutes later.
+                    if Date().timeIntervalSince(waitStartedAt) > Self.agentAnnouncementWaitLimitInSeconds {
+                        BrainLog.line("agents: dropped \(self.pendingAgentAnnouncements.count) spoken outcome(s) — Clicky stayed busy")
+                        self.pendingAgentAnnouncements.removeAll()
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    continue
+                }
+                let announcement = self.pendingAgentAnnouncements.removeFirst()
+                await self.speakOutcomeLine(announcement)
+                // Hold the queue until this line finishes playing.
+                while self.elevenLabsTTSClient.isPlaying {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                }
+                if self.voiceState == .responding {
+                    self.voiceState = .idle
+                }
+            }
+            self?.agentAnnouncementTask = nil
+        }
     }
 
     // MARK: - M5.2 Unified UI Tools (screenshot / ui / osascript / wait)
@@ -391,382 +580,7 @@ extension CompanionManager {
         return actionResultText
     }
 
-    // MARK: - Computer-Use Run Execution (GUI click/type agent)
-
-    /// Step cap per computer-use run — free models are weak at UI
-    /// navigation, so a confused run fails cheap.
-    private static let maximumComputerUseStepCount = 12
-
-    /// Wall-clock cap per computer-use run.
-    private static let maximumComputerUseDurationInSeconds: TimeInterval = 120
-
-    /// Pause after each action so the UI can settle (windows animate,
-    /// fields take focus) before the next screenshot is captured.
-    private static let computerUseStepSettleDurationNanoseconds: UInt64 = 500_000_000
-
-    /// Consecutive per-step replies with no valid action tag before the run
-    /// gives up — one leaked prose reply is tolerated, two in a row means
-    /// the model can't find its next move.
-    private static let maximumConsecutiveInvalidComputerUseSteps = 2
-
-    /// One action the computer-use loop can perform, parsed from the model's
-    /// single-tag per-step reply. Coordinates are screenshot pixels
-    /// (top-left origin), converted to AppKit globals before posting.
-    enum ComputerUseAction {
-        case click(x: Int, y: Int)
-        case clickElement(index: Int)
-        case typeText(text: String)
-        case pressKey(keyName: String)
-        case hotKey(keyNames: [String])
-        case scroll(deltaX: Int, deltaY: Int)
-        case done(summary: String)
-    }
-
-    /// Executes a [GUI:...] computer-use run: repeatedly captures the cursor
-    /// screen, asks the brain for the next single action, executes it via
-    /// synthetic CGEvents, and loops until the model replies GUI_DONE, a cap
-    /// hits (12 steps / 2 minutes), two consecutive unparseable replies, or
-    /// cancellation. Reuses the agent-run state (`isAgentRunActive`,
-    /// `activeAgentRunProgressLines`) so the Stop button, "stop" commands,
-    /// and panel status cover both run kinds. Returns the outcome line.
-    func executeComputerUseRun(goal: String, source: ReplySource) async -> String {
-        isAgentRunActive = true
-        activeAgentRunProgressLines = []
-        defer { isAgentRunActive = false }
-
-        let computerUseSourceLabel = source == .voice ? "voice" : "typed"
-        LazyAnalytics.trackComputerUseRunStarted(source: computerUseSourceLabel)
-        LazyLatency.mark("computer-use-run-started")
-        let computerUseRunStartDate = Date()
-        print("🖥 Computer-use run started (\(computerUseSourceLabel)): \(goal)")
-
-        var completedActionHistoryLines: [String] = []
-        var consecutiveInvalidStepCount = 0
-        var outcomeLine = "I couldn't figure out the next step."
-
-        // Verification: the screen right before the last action, and the
-        // history line it produced — compared against the next capture to
-        // detect no-effect steps (A3).
-        var captureBeforeLastAction: CompanionScreenCapture?
-        var pendingVerificationHistoryIndex: Int?
-
-        activeStepIndexedElements = []
-
-        for stepNumber in 1...Self.maximumComputerUseStepCount {
-            guard !Task.isCancelled else {
-                outcomeLine = "I stopped the computer-use run — cancelled after \(stepNumber - 1) steps."
-                LazyAnalytics.trackComputerUseRunAborted(reason: "cancelled")
-                break
-            }
-            if Date().timeIntervalSince(computerUseRunStartDate) > Self.maximumComputerUseDurationInSeconds {
-                outcomeLine = "I stopped the computer-use run — it timed out after \(stepNumber - 1) steps."
-                LazyAnalytics.trackComputerUseRunAborted(reason: "timeout")
-                print("🖥 Computer-use run timed out at step \(stepNumber)")
-                break
-            }
-
-            // Fresh capture every step — the screen changes after each action.
-            let cursorScreenCapture: CompanionScreenCapture
-            do {
-                let screenCaptures = try await CompanionScreenCaptureUtility.captureAllScreensAsJPEG()
-                guard let capturedCursorScreen = screenCaptures.first(where: { $0.isCursorScreen }) else {
-                    outcomeLine = "The computer-use run failed: no screen capture."
-                    LazyAnalytics.trackComputerUseRunAborted(reason: "error")
-                    break
-                }
-                cursorScreenCapture = capturedCursorScreen
-            } catch {
-                outcomeLine = "The computer-use run failed: \(error.localizedDescription)"
-                LazyAnalytics.trackComputerUseRunAborted(reason: "error")
-                break
-            }
-            LazyLatency.mark("computer-use-step-capture")
-
-            // A3 — did the previous action visibly change the screen?
-            // Raw-vs-raw downscale diff; a no-effect step gets the reason
-            // burned into the history line the brain sees next step.
-            if let pendingIndex = pendingVerificationHistoryIndex,
-               let priorCapture = captureBeforeLastAction,
-               pendingIndex < completedActionHistoryLines.count {
-                let changedRatio = Self.screenDifferenceRatio(
-                    from: priorCapture.imageData,
-                    to: cursorScreenCapture.imageData
-                )
-                if changedRatio < 0.003 {
-                    completedActionHistoryLines[pendingIndex]
-                        += " — the screen did not visibly change after this step"
-                    print("[verify] step \(pendingIndex + 1): UNCHANGED (\(String(format: "%.3f", changedRatio * 100))% pixels)")
-                } else {
-                    print("[verify] step \(pendingIndex + 1): changed \(String(format: "%.2f", changedRatio * 100))% pixels")
-                }
-            }
-            pendingVerificationHistoryIndex = nil
-            captureBeforeLastAction = nil
-
-            // A1/A2 — AX grounding: number the frontmost app's pressable
-            // elements that sit on this screen (reading order), burn amber
-            // badges into the screenshot, and pass the badge legend along.
-            let stepIndexedElements = await AXElementIndexer.indexElements(capture: cursorScreenCapture)
-            activeStepIndexedElements = stepIndexedElements
-            let groundedScreenshotData = AXElementIndexer.overlayBadges(
-                on: cursorScreenCapture.imageData,
-                elements: stepIndexedElements,
-                capture: cursorScreenCapture
-            )
-            let indexedElementLegendText = stepIndexedElements.isEmpty
-                ? nil
-                : AXElementIndexer.legendText(for: stepIndexedElements)
-
-            let actionHistoryText = completedActionHistoryLines.isEmpty
-                ? "none yet"
-                : completedActionHistoryLines.joined(separator: "; ")
-
-            let stepReplyText: String
-            do {
-                stepReplyText = try await openCodeChatClient.runComputerUseStep(
-                    goal: goal,
-                    actionHistoryText: actionHistoryText,
-                    currentStepNumber: stepNumber,
-                    maximumStepCount: Self.maximumComputerUseStepCount,
-                    screenshotImageData: groundedScreenshotData,
-                    screenshotPixelWidth: cursorScreenCapture.screenshotWidthInPixels,
-                    screenshotPixelHeight: cursorScreenCapture.screenshotHeightInPixels,
-                    indexedElementLegendText: indexedElementLegendText,
-                    semanticModelChoice: effectiveSemanticModelChoice
-                )
-            } catch is CancellationError {
-                outcomeLine = "I stopped the computer-use run — cancelled after \(stepNumber - 1) steps."
-                LazyAnalytics.trackComputerUseRunAborted(reason: "cancelled")
-                break
-            } catch {
-                outcomeLine = "The computer-use run failed: \(error.localizedDescription)"
-                LazyAnalytics.trackComputerUseRunAborted(reason: "error")
-                recordLastError("computer-use step failed — \(String(error.localizedDescription.prefix(160)))")
-                print("🖥 Computer-use step \(stepNumber) request failed: \(error)")
-                break
-            }
-            LazyLatency.mark("computer-use-step-brain")
-
-            guard let computerUseAction = Self.parseComputerUseAction(from: stepReplyText) else {
-                consecutiveInvalidStepCount += 1
-                print("🖥 Computer-use step \(stepNumber) had no valid action tag: \(stepReplyText.prefix(120))")
-                handleAgentRunProgressLine("→ step \(stepNumber): no valid action (\(stepReplyText.prefix(60)))", source: source)
-                if consecutiveInvalidStepCount >= Self.maximumConsecutiveInvalidComputerUseSteps {
-                    outcomeLine = "I couldn't figure out the next step."
-                    LazyAnalytics.trackComputerUseRunAborted(reason: "invalid_steps")
-                    break
-                }
-                continue
-            }
-            consecutiveInvalidStepCount = 0
-
-            if case .done(let doneSummary) = computerUseAction {
-                outcomeLine = doneSummary.isEmpty
-                    ? "Done."
-                    : "Done. \(doneSummary)"
-                LazyAnalytics.trackComputerUseRunCompleted(
-                    durationMilliseconds: Int(Date().timeIntervalSince(computerUseRunStartDate) * 1000),
-                    stepCount: stepNumber - 1
-                )
-                LazyLatency.mark("computer-use-run-finished")
-                print("🖥 Computer-use run finished at step \(stepNumber): \(outcomeLine)")
-                break
-            }
-
-            let progressLineText = Self.describeComputerUseAction(computerUseAction, stepNumber: stepNumber)
-            completedActionHistoryLines.append(progressLineText)
-            handleAgentRunProgressLine("→ \(progressLineText)", source: source)
-
-            await performComputerUseAction(computerUseAction, on: cursorScreenCapture)
-            LazyLatency.mark("computer-use-step-executed")
-
-            // Arm A3 verification: compare this pre-action capture against
-            // the next step's capture.
-            captureBeforeLastAction = cursorScreenCapture
-            pendingVerificationHistoryIndex = completedActionHistoryLines.count - 1
-
-            // Last step reached without a GUI_DONE — report the cap.
-            if stepNumber == Self.maximumComputerUseStepCount {
-                outcomeLine = "I stopped the computer-use run — hit the step limit after \(Self.maximumComputerUseStepCount) steps."
-                LazyAnalytics.trackComputerUseRunAborted(reason: "step_limit")
-                print("🖥 Computer-use run hit the step limit")
-                break
-            }
-
-            // Let the UI settle (focus changes, animations) before the next
-            // screenshot so the model sees a stable screen.
-            try? await Task.sleep(nanoseconds: Self.computerUseStepSettleDurationNanoseconds)
-        }
-
-        return outcomeLine
-    }
-
-    /// Parses the model's single-tag per-step reply into one action. Returns
-    /// nil when no valid tag is present (prose-only replies, format drift).
-    static func parseComputerUseAction(from stepReplyText: String) -> ComputerUseAction? {
-        if let elementMatch = firstRegexMatch(pattern: #"\[GUI_CLICK_EL:\s*(\d+)\s*\]"#, in: stepReplyText, captureGroupCount: 1),
-           let elementIndexText = rangeOfCaptureGroup(1, in: elementMatch, of: stepReplyText),
-           let elementIndex = Int(stepReplyText[elementIndexText]), elementIndex >= 1 {
-            return .clickElement(index: elementIndex)
-        }
-        if let clickMatch = firstRegexMatch(pattern: #"\[GUI_CLICK:\s*(\d+)\s*,\s*(\d+)\s*\]"#, in: stepReplyText, captureGroupCount: 2),
-           let xText = rangeOfCaptureGroup(1, in: clickMatch, of: stepReplyText),
-           let yText = rangeOfCaptureGroup(2, in: clickMatch, of: stepReplyText),
-           let xCoordinate = Int(stepReplyText[xText]), let yCoordinate = Int(stepReplyText[yText]) {
-            return .click(x: xCoordinate, y: yCoordinate)
-        }
-        if let typeMatch = firstRegexMatch(pattern: #"\[GUI_TYPE:([^\]]+)\]"#, in: stepReplyText, captureGroupCount: 1),
-           let typeTextRange = rangeOfCaptureGroup(1, in: typeMatch, of: stepReplyText) {
-            let typedText = String(stepReplyText[typeTextRange])
-            return .typeText(text: typedText)
-        }
-        if let keyMatch = firstRegexMatch(pattern: #"\[GUI_KEY:\s*([a-z]+)\s*\]"#, in: stepReplyText, captureGroupCount: 1),
-           let keyNameRange = rangeOfCaptureGroup(1, in: keyMatch, of: stepReplyText) {
-            return .pressKey(keyName: String(stepReplyText[keyNameRange]))
-        }
-        if let hotKeyMatch = firstRegexMatch(pattern: #"\[GUI_HOTKEY:\s*([^\]]+)\]"#, in: stepReplyText, captureGroupCount: 1),
-           let hotKeyNamesRange = rangeOfCaptureGroup(1, in: hotKeyMatch, of: stepReplyText) {
-            let hotKeyNames = String(stepReplyText[hotKeyNamesRange])
-                .split(separator: ",")
-                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
-                .filter { !$0.isEmpty }
-            guard !hotKeyNames.isEmpty else { return nil }
-            return .hotKey(keyNames: hotKeyNames)
-        }
-        if let scrollMatch = firstRegexMatch(pattern: #"\[GUI_SCROLL:\s*(-?\d+)\s*,\s*(-?\d+)\s*\]"#, in: stepReplyText, captureGroupCount: 2),
-           let deltaXText = rangeOfCaptureGroup(1, in: scrollMatch, of: stepReplyText),
-           let deltaYText = rangeOfCaptureGroup(2, in: scrollMatch, of: stepReplyText),
-           let deltaX = Int(stepReplyText[deltaXText]), let deltaY = Int(stepReplyText[deltaYText]) {
-            return .scroll(deltaX: deltaX, deltaY: deltaY)
-        }
-        if let doneMatch = firstRegexMatch(pattern: #"\[GUI_DONE:([^\]]*)\]"#, in: stepReplyText, captureGroupCount: 1),
-           let doneSummaryRange = rangeOfCaptureGroup(1, in: doneMatch, of: stepReplyText) {
-            return .done(summary: String(stepReplyText[doneSummaryRange]).trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        return nil
-    }
-
-    private static func firstRegexMatch(pattern: String, in text: String, captureGroupCount: Int) -> NSTextCheckingResult? {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        return regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text))
-    }
-
-    private static func rangeOfCaptureGroup(_ groupIndex: Int, in match: NSTextCheckingResult, of text: String) -> Range<String.Index>? {
-        guard let range = Range(match.range(at: groupIndex), in: text) else { return nil }
-        return range
-    }
-
-    /// One console/history line per action, e.g. "step 3: click (412, 388)".
-    private static func describeComputerUseAction(_ computerUseAction: ComputerUseAction, stepNumber: Int) -> String {
-        switch computerUseAction {
-        case .click(let x, let y):
-            return "step \(stepNumber): click (\(x), \(y))"
-        case .clickElement(let elementIndex):
-            return "step \(stepNumber): press element \(elementIndex)"
-        case .typeText(let text):
-            return "step \(stepNumber): type \"\(text)\""
-        case .pressKey(let keyName):
-            return "step \(stepNumber): key \(keyName)"
-        case .hotKey(let keyNames):
-            return "step \(stepNumber): hotkey \(keyNames.joined(separator: "+"))"
-        case .scroll(let deltaX, let deltaY):
-            return "step \(stepNumber): scroll (\(deltaX), \(deltaY))"
-        case .done:
-            return "step \(stepNumber): done"
-        }
-    }
-
-    /// Posts the synthetic events for one parsed action. Click coordinates
-    /// use the same screenshot-pixel → AppKit-global conversion as POINT
-    /// pointing; typing reuses the dictation keystroke machinery.
-    // M10.b: async — the AXPress inside it runs off the main actor (a busy
-    // target app can cost ≤2 s, never a UI freeze).
-    private func performComputerUseAction(_ computerUseAction: ComputerUseAction, on screenCapture: CompanionScreenCapture) async {
-        switch computerUseAction {
-        case .click(let x, let y):
-            let globalClickLocation = computerUseGlobalLocation(
-                screenshotPixelX: CGFloat(x),
-                screenshotPixelY: CGFloat(y),
-                screenCapture: screenCapture
-            )
-            postMouseClick(at: globalClickLocation)
-            print("🖥 Computer-use click at screenshot (\(x), \(y)) → global (\(Int(globalClickLocation.x)), \(Int(globalClickLocation.y)))")
-        case .clickElement(let elementIndex):
-            guard let indexedElement = activeStepIndexedElements.first(where: { $0.index == elementIndex }) else {
-                print("🖥 Computer-use element \(elementIndex) not in this step's index (badges may be stale)")
-                return
-            }
-            let didPress = await AXElementIndexer.performPress(indexedElement.element)
-            print("🖥 Computer-use AXPress element \(elementIndex) (\(indexedElement.role) '\(indexedElement.title)') → \(didPress ? "ok" : "rejected")")
-        case .typeText(let text):
-            postComputerUseTypedText(text)
-            print("🖥 Computer-use typed \(text.prefix(80))")
-        case .pressKey(let keyName):
-            postComputerUseKeyPress(keyName: keyName)
-            print("🖥 Computer-use key \(keyName)")
-        case .hotKey(let keyNames):
-            postComputerUseHotKey(keyNames: keyNames)
-            print("🖥 Computer-use hotkey \(keyNames.joined(separator: "+"))")
-        case .scroll(let deltaX, let deltaY):
-            // Prompt contract: positive dy scrolls down; CGEvent's wheel1 is
-            // inverted (positive = content moves down / finger up), so flip.
-            postComputerUseScroll(deltaX: deltaX, deltaY: deltaY)
-            print("🖥 Computer-use scroll (\(deltaX), \(deltaY))")
-        case .done:
-            break
-        }
-    }
-
-    // MARK: - A3 step verification (screen diff)
-
-    /// Ratio (0…1) of pixels that changed between two raw step captures.
-    /// Both are downscaled to a 320-px-wide luma strip first — big enough to
-    /// catch dialogs/typing/nav, cheap enough per step.
-    static func screenDifferenceRatio(from oldImageData: Data, to newImageData: Data) -> Double {
-        guard let oldLuma = Self.lumaPixels(from: oldImageData, targetWidth: 320),
-              let newLuma = Self.lumaPixels(from: newImageData, targetWidth: 320),
-              !oldLuma.isEmpty, oldLuma.count == newLuma.count else {
-            return 1.0
-        }
-        let changedCount = zip(oldLuma, newLuma).filter { old, new in
-            abs(Int(old) - Int(new)) > 12
-        }.count
-        return Double(changedCount) / Double(oldLuma.count)
-    }
-
-    private static func lumaPixels(from imageData: Data, targetWidth: Int) -> [UInt8]? {
-        guard let image = NSImage(data: imageData),
-              image.size.width > 1, image.size.height > 1 else { return nil }
-        let targetHeight = max(1, Int((image.size.height / image.size.width) * CGFloat(targetWidth)))
-        guard let bitmap = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: targetWidth,
-            pixelsHigh: targetHeight,
-            bitsPerSample: 8,
-            samplesPerPixel: 3,
-            hasAlpha: false,
-            isPlanar: false,
-            colorSpaceName: .calibratedRGB,
-            bytesPerRow: targetWidth * 3,
-            bitsPerPixel: 24
-        ) else { return nil }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-        image.draw(in: NSRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
-        NSGraphicsContext.restoreGraphicsState()
-
-        guard let rawBytes = bitmap.bitmapData else { return nil }
-        let byteCount = targetWidth * targetHeight * 3
-        var luma = [UInt8]()
-        luma.reserveCapacity(targetWidth * targetHeight)
-        for offset in stride(from: 0, to: byteCount, by: 3) {
-            let red = Int(rawBytes[offset])
-            let green = Int(rawBytes[offset + 1])
-            let blue = Int(rawBytes[offset + 2])
-            luma.append(UInt8((red * 30 + green * 59 + blue * 11) / 100))
-        }
-        return luma
-    }
+    // MARK: - CGEvent helpers (used by the unified ui tool)
 
     /// Screenshot pixel coords → AppKit global coords — the same scale/flip
     /// math element pointing uses (POINT tags).

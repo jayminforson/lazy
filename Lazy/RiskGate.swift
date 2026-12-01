@@ -35,6 +35,9 @@ enum RiskGate {
         case .emptyTrash:
             // Emptying the Trash is permanent — beyond-trash deletion.
             return true
+        case .sendMessage, .sendWhatsApp:
+            // S2/S3 — a sent message can't be unsent: always ask.
+            return true
         default:
             return false
         }
@@ -55,6 +58,10 @@ enum RiskGate {
         switch actionTask {
         case .emptyTrash:
             return "That empties the Trash for good. Should I go ahead?"
+        case .sendMessage(let recipient, let text):
+            return "I'll text \(recipient): \u{201C}\(text)\u{201D}. Should I send it?"
+        case .sendWhatsApp(let recipient, let text):
+            return "I'll WhatsApp \(recipient): \u{201C}\(text)\u{201D}. Should I send it?"
         default:
             return "That's a permanent change. Should I go ahead?"
         }
@@ -80,12 +87,43 @@ enum RiskGate {
     ]
 
     static func answer(matching messageText: String) -> RiskConfirmationAnswer? {
-        let normalizedText = messageText
+        // S6 — spoken answers arrive punctuated and padded ("Yes, send it.",
+        // "No, don't send it"), which the old whole-string match missed, so
+        // the yes fell through to the brain. Punctuation is stripped and a
+        // SHORT answer that opens with a yes/no word counts; anything with a
+        // negation or a change request is never a yes.
+        let words = messageText
             .lowercased()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: " .!"))
+            .replacingOccurrences(of: "’", with: "'")
+            .components(separatedBy: CharacterSet.letters.union(CharacterSet(charactersIn: "'")).inverted)
+            .filter { !$0.isEmpty }
+        let normalizedText = words.joined(separator: " ")
         if yesAnswerPhrases.contains(normalizedText) { return .yes }
         if noAnswerPhrases.contains(normalizedText) { return .no }
-        return nil
+        guard !words.isEmpty, words.count <= 7 else { return nil }
+
+        let negations: Set<String> = ["no", "not", "don't", "dont", "never", "cancel", "stop", "wait", "hold", "nope", "nah"]
+        let changeWords: Set<String> = ["change", "edit", "instead", "but", "rewrite", "make", "add", "remove", "shorter", "longer"]
+        let first = words[0]
+        if ["no", "nope", "nah", "don't", "dont", "cancel", "stop", "never"].contains(first) {
+            return .no
+        }
+        let yesOpeners: Set<String> = ["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "alright", "send", "go", "do", "please", "absolutely", "definitely"]
+        // Every word must belong to a yes-shaped answer — "okay, what's the
+        // weather?" opens with "okay" but must never confirm a pending send.
+        let yesVocabulary: Set<String> = yesOpeners.union([
+            "it", "ahead", "that", "that's", "thats", "right", "correct", "fine", "now", "the", "message",
+            "text", "whatsapp", "email", "reply", "sounds", "good", "great", "perfect", "thanks", "thank",
+            "you", "and", "just", "is", "looks", "proceed", "for", "me", "on", "send", "sent"
+        ])
+        guard yesOpeners.contains(first),
+              words.allSatisfy({ yesVocabulary.contains($0) }),
+              !words.contains(where: { negations.contains($0) || changeWords.contains($0) }) else { return nil }
+        // "please" / "go" / "do" alone must still be about doing it.
+        if ["please", "go", "do"].contains(first) {
+            let joined = normalizedText
+            guard joined.contains("send") || joined.contains("go ahead") || joined.contains("do it") || joined.contains("proceed") else { return nil }
+        }
+        return .yes
     }
 }

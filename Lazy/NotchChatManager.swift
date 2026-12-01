@@ -1,28 +1,25 @@
 //
 //  NotchChatManager.swift
-//  leanring-buddy
+//  Clicky
 //
-//  Owns the HeyClicky-style notch chat: a small pill ("tap") hugging the
-//  top-center screen edge that toggles a chat sheet springing down from
-//  the top. The pill is a fake notch on non-notch Macs and lines up with
-//  the real notch (safeAreaInsets) on notched MacBooks. Both windows join
-//  all Spaces and float over fullscreen apps.
+//  UI5 — the notch, with HeyClicky's flow: a small resting pill hugging the
+//  top-centre screen edge (the Clicky eyes, a status dot and an unread
+//  badge); HOVER opens a quick peek right under it (Suggestions, recent
+//  chats, connected apps) that tucks back in when the pointer leaves; CLICK
+//  grows Home out of the notch (Home holds the chat, Suggestions and
+//  Settings — the separate chat sheet is gone). The pill lines up with the
+//  real notch on notched MacBooks and is a fake notch elsewhere; every
+//  window joins all Spaces and floats over full-screen apps.
 //
 
 import AppKit
 import Combine
 import SwiftUI
 
-/// NSPanel subclass so the borderless sheet can take keyboard focus for
-/// the chat input (same trick as the menu bar panel's KeyablePanel).
-private final class NotchKeyablePanel: NSPanel {
-    override var canBecomeKey: Bool { true }
-}
-
 extension Notification.Name {
-    /// Posted after the notch sheet finishes opening and becomes key —
-    /// ChatView listens to grab input focus (its onAppear fires too early
-    /// on first open and never again on reopens).
+    /// Posted after Home finishes opening and becomes key — ChatView
+    /// listens to grab input focus (its onAppear fires too early on first
+    /// open and never again on reopens).
     static let clickyNotchSheetDidOpen = Notification.Name("clickyNotchSheetDidOpen")
 }
 
@@ -31,37 +28,38 @@ final class NotchChatManager: ObservableObject {
     private let companionManager: CompanionManager
 
     private var pillPanel: NSPanel?
-    private var sheetPanel: NotchKeyablePanel?
-    private var outsideClickMonitor: Any?
-    private var escapeKeyMonitor: Any?
+    private var peekPanel: NSPanel?
     private var screenParametersObserver: NSObjectProtocol?
-    /// M-notch-fix: space/app-activation tokens that re-front the pill/sheet —
+    /// M-notch-fix: space/app-activation tokens that re-front the pill —
     /// defends against the window server burying a statusBar-level panel of
-    /// an accessory app after focus changes (the "only shows over the
-    /// desktop" report).
+    /// an accessory app after focus changes.
     private var refrontObservers: [NSObjectProtocol] = []
 
-    /// Drives the sheet's extrusion animation: the SwiftUI content scales
-    /// from the notch (top-center anchor) to full size when this flips.
-    /// Published so NotchChatSheetView re-renders and springs.
-    @Published private(set) var isSheetOpen = false
+    /// Mirrors Home's open state, so everything that must step aside for
+    /// Home (walkthrough card, task cards, agent cards, the peek) can
+    /// observe one place.
+    @Published private(set) var isHomeOpen = false
+    /// True while the quick peek is on screen.
+    @Published private(set) var isPeekShowing = false
 
-    /// M8 — sheet body mode: false = chat (the default fresh draft),
-    /// true = the Recents list. Reset to false on every open (openSheet)
-    /// and on every row/new-chat tap back into a chat.
-    @Published var showingRecents = false
+    private weak var homeWindowManager: HomeWindowManager?
+    private var homeOpenCancellable: AnyCancellable?
 
-    /// Set by the app delegate: opens the Home dashboard. The sheet header's
-    /// house button calls through here.
-    var onOpenHome: (() -> Void)?
+    /// Hover → peek timing.
+    private var peekOpenTask: Task<Void, Never>?
+    private var peekTuckTimer: Timer?
+    private var pointerLeftAt: Date?
+    private static let peekOpenDelay: TimeInterval = 0.18
+    private static let peekTuckGrace: TimeInterval = 0.35
+
+    static let quickPeekDefaultsKey = "clickyNotchQuickPeek"
+    static var isQuickPeekEnabled: Bool {
+        UserDefaults.standard.object(forKey: quickPeekDefaultsKey) as? Bool ?? true
+    }
 
     // Window chrome sizes
-    private static let pillSize = NSSize(width: 128, height: 34)
-    private static let sheetSize = NSSize(width: 420, height: 560)
-    private static let sheetMaximumHeightAboveScreenBottom: CGFloat = 48
-    /// How long the close-collapse spring takes before the panel is ordered
-    /// out (must be longer than the spring's settle time).
-    private static let closeAnimationDuration: TimeInterval = 0.45
+    static let pillSize = NSSize(width: 128, height: 34)
+    static let peekWidth: CGFloat = 320
 
     init(companionManager: CompanionManager) {
         self.companionManager = companionManager
@@ -70,8 +68,6 @@ final class NotchChatManager: ObservableObject {
     }
 
     deinit {
-        // Monitors and observers are torn down on the main thread via
-        // hidePill()/closeSheet(); this is a last-resort safety net.
         if let screenParametersObserver {
             NotificationCenter.default.removeObserver(screenParametersObserver)
         }
@@ -80,23 +76,56 @@ final class NotchChatManager: ObservableObject {
         }
     }
 
-    // MARK: - Public API
+    // MARK: - Home bridge
 
-    func toggle() {
-        if isSheetOpen {
-            closeSheet()
+    /// App-delegate wiring: the notch opens this Home window.
+    func attachHomeWindow(_ homeWindowManager: HomeWindowManager) {
+        self.homeWindowManager = homeWindowManager
+        homeOpenCancellable = homeWindowManager.$isOpen
+            .receive(on: RunLoop.main)
+            .sink { [weak self] isOpen in
+                guard let self else { return }
+                self.isHomeOpen = isOpen
+                if isOpen { self.hidePeek() }
+            }
+    }
+
+    /// Click on the notch (or the chat hotkey): grow Home out of the notch,
+    /// or tuck it back in if it's already open.
+    func toggleHome() {
+        guard let homeWindowManager else { return }
+        if homeWindowManager.isOpen {
+            homeWindowManager.close()
         } else {
-            openSheet()
+            openHome(pane: nil)
         }
     }
 
-    /// Shows or hides the pill. Hiding also closes the sheet — used when
-    /// permissions are revoked or onboarding is replayed.
+    /// Opens Home on a specific pane (nil = where it was / the greeting).
+    func openHome(pane: HomePane?) {
+        hidePeek()
+        repositionPill()
+        homeWindowManager?.show(pane: pane)
+        LazyAnalytics.trackNotchChatOpened()
+    }
+
+    /// Opens Home on the chat that's active (UI3 "Adjust" on a task card).
+    func openHomeChat() {
+        openHome(pane: .chat)
+    }
+
+    func closeHome() {
+        homeWindowManager?.close()
+    }
+
+    /// Shows or hides the notch. Hiding also closes Home and the peek —
+    /// used when permissions are revoked or onboarding is replayed.
     func setPillVisible(_ isVisible: Bool) {
         if isVisible {
             showPill()
         } else {
-            closeSheet()
+            hidePeek()
+            closeHome()
             hidePill()
         }
     }
@@ -112,9 +141,8 @@ final class NotchChatManager: ObservableObject {
                 defer: false
             )
             // M-notch-fix: above .statusBar so neither the menu bar, another
-            // app's status-level panels, nor our own Home/tour/guide panels
-            // can ever cover the strip; ties with system menus (.popUpMenu),
-            // where open order still decides — menus opened later stay on top.
+            // app's status-level panels, nor our own Home/agent/guide panels
+            // can ever cover the strip.
             newPillPanel.level = .popUpMenu
             newPillPanel.isOpaque = false
             newPillPanel.backgroundColor = .clear
@@ -128,14 +156,8 @@ final class NotchChatManager: ObservableObject {
                 rootView: NotchPillView(
                     companionManager: companionManager,
                     notchChatManager: self,
-                    onTap: { [weak self] in
-                        self?.toggle()
-                    },
-                    onDwellComplete: { [weak self] in
-                        // Dwell-to-peek: only opens — never toggles closed.
-                        guard let self, !self.isSheetOpen else { return }
-                        self.openSheet()
-                    }
+                    onTap: { [weak self] in self?.toggleHome() },
+                    onHoverChanged: { [weak self] isHovering in self?.pillHoverChanged(isHovering) }
                 )
             )
             pillHostingView.frame = NSRect(origin: .zero, size: Self.pillSize)
@@ -151,7 +173,7 @@ final class NotchChatManager: ObservableObject {
     }
 
     private func repositionPill() {
-        guard let pillPanel, let targetScreen = screenForNotchChat() else { return }
+        guard let pillPanel, let targetScreen = screenForNotch() else { return }
         let pillOrigin = NSPoint(
             x: targetScreen.frame.midX - Self.pillSize.width / 2,
             // Flush with the top edge so the pill reads as part of the
@@ -159,6 +181,12 @@ final class NotchChatManager: ObservableObject {
             y: targetScreen.frame.maxY - Self.pillSize.height
         )
         pillPanel.setFrame(NSRect(origin: pillOrigin, size: Self.pillSize), display: true)
+    }
+
+    /// The bottom edge of the notch strip on `screen` — where things that
+    /// hang from the notch (peek, Home, agent cards) start.
+    static func notchBottomY(on screen: NSScreen) -> CGFloat {
+        screen.frame.maxY - pillSize.height
     }
 
     private func observeScreenParameterChanges() {
@@ -173,225 +201,158 @@ final class NotchChatManager: ObservableObject {
         }
     }
 
-    /// M-notch-fix — re-front the notch windows whenever the Space changes
-    /// or the user switches apps. Both are the moments macOS can leave an
-    /// accessory app's panel behind the active app's windows (symptom:
-    /// works over the desktop, buried over windows). Re-positioning also
-    /// snaps the pill onto the screen the mouse is on, so a click on any
-    /// monitor's notch hits a pill that's actually there.
+    /// M-notch-fix — re-front the pill whenever the Space changes or the
+    /// user switches apps (the moments macOS can leave an accessory app's
+    /// panel behind the active app's windows).
     private func observeNotchFrontingEvents() {
         let workspaceCenter = NSWorkspace.shared.notificationCenter
-        refrontObservers.append(workspaceCenter.addObserver(
-            forName: NSWorkspace.activeSpaceDidChangeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refrontNotchWindows(reason: "space change")
-            }
-        })
-        refrontObservers.append(workspaceCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refrontNotchWindows(reason: "app activation")
-            }
-        })
+        for notificationName in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification] {
+            refrontObservers.append(workspaceCenter.addObserver(
+                forName: notificationName,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refrontPill()
+                }
+            })
+        }
     }
 
-    private func refrontNotchWindows(reason: String) {
-        // Only re-front windows that are supposed to be visible — an
-        // ordered-out pill (permissions revoked / onboarding video) must
-        // never be resurrected by an observer.
+    private func refrontPill() {
+        // Never resurrect an ordered-out pill (permissions revoked /
+        // onboarding video).
         guard let pillPanel, pillPanel.isVisible else { return }
         repositionPill()
-        if isSheetOpen, let sheetPanel, sheetPanel.isVisible {
-            // Mirror openSheet's stacking: sheet first, then the pill so the
-            // two read as one continuous notch strip.
-            sheetPanel.orderFrontRegardless()
-            pillPanel.orderFrontRegardless()
+        pillPanel.orderFrontRegardless()
+    }
+
+    // MARK: - Quick peek (hover)
+
+    private func pillHoverChanged(_ isHovering: Bool) {
+        if isHovering {
+            pointerLeftAt = nil
+            guard Self.isQuickPeekEnabled, !isHomeOpen, !isPeekShowing else { return }
+            peekOpenTask?.cancel()
+            peekOpenTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(Self.peekOpenDelay * 1_000_000_000))
+                guard !Task.isCancelled, let self, !self.isHomeOpen else { return }
+                self.showPeek()
+            }
         } else {
-            pillPanel.orderFrontRegardless()
+            peekOpenTask?.cancel()
+            peekOpenTask = nil
         }
     }
 
-    // MARK: - Sheet
-
-    private func openSheet() {
-        // If the user rearranged monitors since the last open, re-center.
-        repositionPill()
-        // Opening the sheet counts as reading — clear the suggestion badge.
-        companionManager.proactiveEngine.markAllRead()
-        // M8 — every open lands on a fresh chat: empty transcript, empty
-        // brain memory; past chats live behind the Recents toggle.
-        companionManager.beginFreshChat()
-        showingRecents = false
-        guard let targetScreen = screenForNotchChat() else { return }
-
-        let fullFrame = sheetFrame(on: targetScreen)
-
-        if sheetPanel == nil {
-            let newSheetPanel = NotchKeyablePanel(
-                contentRect: fullFrame,
-                styleMask: [.borderless, .nonactivatingPanel],
-                backing: .buffered,
-                defer: false
-            )
-            // M-notch-fix: matches the pill's level — both must clear the
-            // same ceiling (see pill note).
-            newSheetPanel.level = .popUpMenu
-            newSheetPanel.isOpaque = false
-            newSheetPanel.backgroundColor = .clear
-            newSheetPanel.hasShadow = false
-            newSheetPanel.hidesOnDeactivate = false
-            newSheetPanel.isReleasedWhenClosed = false
-            newSheetPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-            newSheetPanel.isExcludedFromWindowsMenu = true
-
-            let sheetHostingView = NSHostingView(
-                rootView: NotchChatSheetView(
-                    notchChatManager: self,
-                    companionManager: companionManager,
-                    onOpenHome: { [weak self] in
-                        self?.onOpenHome?()
-                    },
-                    onClose: { [weak self] in
-                        self?.closeSheet()
-                    }
-                )
-            )
-            sheetHostingView.autoresizingMask = [.width, .height]
-            sheetHostingView.frame = NSRect(origin: .zero, size: fullFrame.size)
-            newSheetPanel.contentView = sheetHostingView
-            sheetPanel = newSheetPanel
-        } else if let sheetHostingView = sheetPanel?.contentView as? NSHostingView<NotchChatSheetView> {
-            sheetHostingView.frame = NSRect(origin: .zero, size: fullFrame.size)
-        }
-
-        // Don't fight the menu bar panel for the same screen real estate.
-        NotificationCenter.default.post(name: .clickyDismissPanel, object: nil)
-
-        // The panel is always full-size — the sheet extrudes from the notch
-        // via a top-anchored SwiftUI scale, not a frame animation. Mount the
-        // content at its collapsed state first, then flip isSheetOpen on the
-        // next runloop tick so the spring actually animates (a view that
-        // mounts already-open renders instantly with no transition).
-        isSheetOpen = false
-        sheetPanel?.setFrame(fullFrame, display: true)
-        sheetPanel?.orderFrontRegardless()
-        // The sheet covers the same top-edge strip as the pill — bring the
-        // pill back above it so the two read as one continuous notch.
+    private func showPeek() {
+        guard let screen = screenForNotch() else { return }
+        let panel = ensurePeekPanel()
+        let height = NotchPeekView.preferredHeight(for: companionManager)
+        let frame = NSRect(
+            x: screen.frame.midX - Self.peekWidth / 2,
+            y: Self.notchBottomY(on: screen) - height + 6,
+            width: Self.peekWidth,
+            height: height
+        )
+        panel.setFrame(frame, display: true)
+        panel.orderFrontRegardless()
         pillPanel?.orderFrontRegardless()
-        LazyAnalytics.trackNotchChatOpened()
+        isPeekShowing = true
+        startTuckTimer()
+    }
 
-        installSheetDismissalMonitors()
+    func hidePeek() {
+        peekOpenTask?.cancel()
+        peekOpenTask = nil
+        peekTuckTimer?.invalidate()
+        peekTuckTimer = nil
+        pointerLeftAt = nil
+        guard isPeekShowing else { return }
+        isPeekShowing = false
+        peekPanel?.orderOut(nil)
+    }
 
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.isSheetOpen = true
-            // Take keyboard focus so the chat input works immediately.
-            NSApp.activate(ignoringOtherApps: true)
-            self.sheetPanel?.makeKey()
-            NotificationCenter.default.post(name: .clickyNotchSheetDidOpen, object: nil)
+    /// Tucks the peek back in once the pointer has been outside both the
+    /// pill and the peek for a short grace period.
+    private func startTuckTimer() {
+        peekTuckTimer?.invalidate()
+        peekTuckTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.checkPointerForTuck()
+            }
         }
     }
 
-    /// Internal (not private): the Home button's handler closes the sheet
-    /// before opening the dashboard — the sheet floats above every window
-    /// level and would otherwise cover Home.
-    func closeSheet() {
-        guard isSheetOpen, let sheetPanel else {
-            removeSheetDismissalMonitors()
-            isSheetOpen = false
+    private func checkPointerForTuck() {
+        guard isPeekShowing else { return }
+        let mouse = NSEvent.mouseLocation
+        let isInside = (pillPanel?.frame.insetBy(dx: -4, dy: -4).contains(mouse) ?? false)
+            || (peekPanel?.frame.insetBy(dx: -6, dy: -6).contains(mouse) ?? false)
+        if isInside {
+            pointerLeftAt = nil
             return
         }
-        isSheetOpen = false
-        removeSheetDismissalMonitors()
-
-        // The SwiftUI content springs back into the notch; order the panel
-        // out once the collapse has settled.
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.closeAnimationDuration) { [weak self] in
-            guard let self, self.isSheetOpen == false else { return }
-            self.sheetPanel?.orderOut(nil)
+        if let pointerLeftAt {
+            if Date().timeIntervalSince(pointerLeftAt) >= Self.peekTuckGrace {
+                hidePeek()
+            }
+        } else {
+            pointerLeftAt = Date()
         }
     }
 
-    // MARK: - Dismissal
-
-    private func installSheetDismissalMonitors() {
-        removeSheetDismissalMonitors()
-
-        // Esc (local — the sheet is key when the user is typing in it).
-        escapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 { // escape
-                self?.closeSheet()
-                return nil // swallow so it doesn't leak to the focused field
-            }
-            return event
-        }
-
-        // Clicks in other apps (global — local monitors never see those).
-        // Clicks on our own pill/sheet aren't delivered to global monitors,
-        // so there's no self-dismiss risk.
-        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.closeSheet()
-            }
-        }
-    }
-
-    private func removeSheetDismissalMonitors() {
-        if let escapeKeyMonitor {
-            NSEvent.removeMonitor(escapeKeyMonitor)
-            self.escapeKeyMonitor = nil
-        }
-        if let outsideClickMonitor {
-            NSEvent.removeMonitor(outsideClickMonitor)
-            self.outsideClickMonitor = nil
-        }
+    private func ensurePeekPanel() -> NSPanel {
+        if let peekPanel { return peekPanel }
+        let newPanel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: Self.peekWidth, height: 300),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        newPanel.level = .popUpMenu
+        newPanel.isOpaque = false
+        newPanel.backgroundColor = .clear
+        newPanel.hasShadow = false
+        newPanel.hidesOnDeactivate = false
+        newPanel.isReleasedWhenClosed = false
+        newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        newPanel.isExcludedFromWindowsMenu = true
+        let hostingView = NSHostingView(
+            rootView: NotchPeekView(
+                companionManager: companionManager,
+                onOpen: { [weak self] pane in self?.openHome(pane: pane) }
+            )
+        )
+        hostingView.autoresizingMask = [.width, .height]
+        hostingView.frame = newPanel.contentRect(forFrameRect: newPanel.frame)
+        newPanel.contentView = hostingView
+        peekPanel = newPanel
+        return newPanel
     }
 
     // MARK: - Geometry
 
-    /// The screen the notch chat targets: wherever the mouse is (so opening
-    /// on a second monitor puts the notch there), falling back to the main
-    /// screen.
-    private func screenForNotchChat() -> NSScreen? {
+    /// The screen the notch targets: wherever the mouse is (so the notch
+    /// follows you between monitors), falling back to the main screen.
+    func screenForNotch() -> NSScreen? {
         let mouseLocation = NSEvent.mouseLocation
         return NSScreen.screens.first { $0.frame.contains(mouseLocation) } ?? NSScreen.main
-    }
-
-    private func sheetFrame(on screen: NSScreen) -> NSRect {
-        let sheetHeight = min(
-            Self.sheetSize.height,
-            screen.visibleFrame.height - Self.sheetMaximumHeightAboveScreenBottom
-        )
-        let sheetSize = NSSize(width: Self.sheetSize.width, height: sheetHeight)
-        let origin = NSPoint(
-            x: screen.frame.midX - sheetSize.width / 2,
-            y: screen.frame.maxY - sheetSize.height
-        )
-        return NSRect(origin: origin, size: sheetSize)
     }
 }
 
 // MARK: - Pill View
 
-/// The "tap": a fake-notch pill flush with the top screen edge. Dark like
-/// a real notch, bottom corners rounded, the Clicky eyes on the left (they
-/// blink, glance, and track the pointer), and a status dot wrapped in the
-/// hover-dwell ring on the right: green while listening (push-to-talk held),
-/// yellow while a reply is generating or speaking (voice or typed), blue when
-/// idle. Resting the pointer on the pill fills the ring and peeks the sheet.
+/// The resting notch: a dark pill flush with the top edge, bottom corners
+/// rounded, the Clicky eyes on the left (they blink, glance and track the
+/// pointer), the unread badge, and a status dot on the right — green while
+/// listening, amber while working, blue when idle. Hover peeks; click opens
+/// Home.
 private struct NotchPillView: View {
     @ObservedObject var companionManager: CompanionManager
     @ObservedObject var notchChatManager: NotchChatManager
     let onTap: () -> Void
-    let onDwellComplete: () -> Void
-
-    @StateObject private var dwell = NotchDwellController(duration: 0.6)
+    let onHoverChanged: (Bool) -> Void
 
     private var statusDotColor: Color {
         switch companionManager.notchPillStatus {
@@ -404,6 +365,13 @@ private struct NotchPillView: View {
         }
     }
 
+    /// Things waiting for you: unread suggestions + today's task cards +
+    /// agents that need an answer.
+    private var unreadCount: Int {
+        companionManager.unreadSuggestionCount
+            + companionManager.taskSuggestionsManager.suggestions.count
+    }
+
     var body: some View {
         Button(action: onTap) {
             HStack(spacing: 8) {
@@ -411,42 +379,32 @@ private struct NotchPillView: View {
 
                 Spacer(minLength: 0)
 
-                // M3 unread-suggestion badge — sits left of the status dot;
-                // cleared when the sheet or Home → Suggestions opens.
-                if companionManager.unreadSuggestionCount > 0 {
-                    Text(companionManager.unreadSuggestionCount > 99 ? "99+" : "\(companionManager.unreadSuggestionCount)")
+                if unreadCount > 0 {
+                    Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
                         .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.black)
+                        .foregroundColor(.white)
                         .padding(.horizontal, 6)
-                        .frame(minWidth: 16, minHeight: 14)
-                        .background(Capsule().fill(DS.Colors.warning))
+                        .frame(minWidth: 16, minHeight: 15)
+                        .background(Capsule().fill(ClickyTheme.accentBlue))
                         .transition(.scale(scale: 0.6).combined(with: .opacity))
                 }
 
-                // Status dot; while dwelling, the progress ring grows around it.
-                Group {
-                    if dwell.progress > 0.001 {
-                        NotchDwellRingView(progress: dwell.progress, dotColor: statusDotColor)
-                    } else {
-                        Circle()
-                            .fill(statusDotColor)
-                            .frame(width: 6, height: 6)
-                            .shadow(color: statusDotColor.opacity(0.7), radius: 3)
-                            .frame(width: 20, height: 20)
-                    }
-                }
-                .animation(.easeOut(duration: 0.15), value: dwell.progress > 0.001)
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 6, height: 6)
+                    .shadow(color: statusDotColor.opacity(0.7), radius: 3)
+                    .frame(width: 14, height: 20)
             }
             .padding(.horizontal, 14)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .animation(.spring(duration: 0.3), value: companionManager.unreadSuggestionCount)
+            .animation(.spring(duration: 0.3), value: unreadCount)
             .background(
                 UnevenRoundedRectangle(
                     bottomLeadingRadius: 12,
                     bottomTrailingRadius: 12,
                     style: .continuous
                 )
-                .fill(Color.black.opacity(0.92))
+                .fill(ClickyTheme.notchBlack)
                 .overlay(
                     UnevenRoundedRectangle(
                         bottomLeadingRadius: 12,
@@ -460,16 +418,112 @@ private struct NotchPillView: View {
         }
         .buttonStyle(.plain)
         .pointerCursor()
-        .onHover { hovering in
-            guard !notchChatManager.isSheetOpen else { return }
-            if hovering {
-                dwell.hoverBegan(onComplete: onDwellComplete)
-            } else {
-                dwell.hoverEnded()
+        .onHover { isHovering in onHoverChanged(isHovering) }
+    }
+}
+
+// MARK: - Peek View
+
+/// The quick peek that drops from the notch on hover: Suggestions, your
+/// newest chats and connected apps, plus a way into Home. Tapping a row
+/// grows Home open on it.
+private struct NotchPeekView: View {
+    @ObservedObject var companionManager: CompanionManager
+    let onOpen: (HomePane?) -> Void
+
+    static let maximumChats = 4
+    private static let rowHeight: CGFloat = 46
+
+    /// Height that fits the rows actually shown (the panel is sized to it so
+    /// no transparent area blocks clicks).
+    static func preferredHeight(for companionManager: CompanionManager) -> CGFloat {
+        let chatCount = min(companionManager.conversations.count, maximumChats)
+        let rows = CGFloat(1 + chatCount)
+        return 14 + rows * (rowHeight + 2) + 46 + 14
+    }
+
+    private var recentChats: [CompanionManager.ChatConversation] {
+        Array(companionManager.conversations.sorted { $0.updatedAt > $1.updatedAt }.prefix(Self.maximumChats))
+    }
+
+    var body: some View {
+        VStack(spacing: 2) {
+            peekRow(
+                avatar: ThreadAvatar(tint: Color(hex: "#E8789E"), systemImage: "sparkles"),
+                title: "Suggestions",
+                preview: companionManager.taskSuggestionsManager.suggestions.first?.title
+                    ?? companionManager.proactiveEngine.suggestions.first?.title
+                    ?? "Ideas from Clicky show up here",
+                timeText: "",
+                unread: companionManager.unreadSuggestionCount + companionManager.taskSuggestionsManager.suggestions.count
+            ) {
+                onOpen(.suggestions)
             }
+
+            ForEach(recentChats) { conversation in
+                peekRow(
+                    avatar: ThreadAvatar(
+                        tint: ThreadAvatar.tint(for: conversation.id),
+                        initial: String(conversation.title.first ?? "C").uppercased()
+                    ),
+                    title: conversation.title,
+                    preview: conversation.messages.last?.text ?? "",
+                    timeText: HomeView.timeText(for: conversation.updatedAt),
+                    unread: 0
+                ) {
+                    companionManager.openConversation(id: conversation.id)
+                    onOpen(.chat)
+                }
+            }
+
+            HStack(spacing: 8) {
+                ClickyPillButton(title: "New chat", systemImage: "plus", style: .darkSecondary) {
+                    companionManager.beginFreshChat()
+                    onOpen(.chat)
+                }
+                ClickyPillButton(title: "Draw", systemImage: "pencil.tip", style: .darkSecondary) {
+                    companionManager.toggleDrawMode()
+                }
+                .help("Circle or underline something on screen, then ask (Control + Command + P)")
+                Spacer()
+                ClickyPillButton(title: "Open Home", style: .darkPrimary) {
+                    onOpen(nil)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.top, 8)
         }
-        .onChange(of: notchChatManager.isSheetOpen) { _, isOpen in
-            if isOpen { dwell.reset() }
+        .pointerCursor()
+        .padding(8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(
+            ZStack {
+                ClickyTheme.surface
+                DotGridBackground()
+            }
+            .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: 18, bottomTrailingRadius: 18, style: .continuous))
+        )
+    }
+
+    private func peekRow(
+        avatar: ThreadAvatar,
+        title: String,
+        preview: String,
+        timeText: String,
+        unread: Int,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HomeThreadRow(
+                avatar: avatar,
+                title: title,
+                preview: preview,
+                timeText: timeText,
+                unreadCount: unread,
+                showsUnreadDot: unread > 0
+            )
+            .frame(height: Self.rowHeight)
         }
+        .buttonStyle(.plain)
     }
 }

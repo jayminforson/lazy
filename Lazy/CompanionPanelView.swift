@@ -136,7 +136,7 @@ struct CompanionPanelView: View {
                     .frame(width: 20, height: 20)
                     .background(
                         Circle()
-                            .fill(Color.white.opacity(0.08))
+                            .fill(HomeTheme.fill(0.08))
                     )
             }
             .buttonStyle(.plain)
@@ -218,7 +218,7 @@ struct CompanionPanelView: View {
                         .padding(.vertical, 8)
                         .background(
                             RoundedRectangle(cornerRadius: DS.CornerRadius.medium, style: .continuous)
-                                .fill(Color.white.opacity(0.08))
+                                .fill(HomeTheme.fill(0.08))
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: DS.CornerRadius.medium, style: .continuous)
@@ -627,7 +627,7 @@ struct CompanionPanelView: View {
                 .padding(.vertical, 6)
                 .background(
                     RoundedRectangle(cornerRadius: DS.CornerRadius.small, style: .continuous)
-                        .fill(Color.white.opacity(0.08))
+                        .fill(HomeTheme.fill(0.08))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: DS.CornerRadius.small, style: .continuous)
@@ -643,7 +643,7 @@ struct CompanionPanelView: View {
                 .padding(.vertical, 6)
                 .background(
                     RoundedRectangle(cornerRadius: DS.CornerRadius.small, style: .continuous)
-                        .fill(Color.white.opacity(0.08))
+                        .fill(HomeTheme.fill(0.08))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: DS.CornerRadius.small, style: .continuous)
@@ -682,7 +682,7 @@ struct CompanionPanelView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(
-                            Capsule().fill(canSaveSkillDraft ? DS.Colors.accent : Color.white.opacity(0.06))
+                            Capsule().fill(canSaveSkillDraft ? DS.Colors.accent : HomeTheme.fill(0.06))
                         )
                 }
                 .buttonStyle(.plain)
@@ -831,10 +831,11 @@ struct CompanionPanelView: View {
             HStack(spacing: 0) {
                 modelOptionButton(label: "Fast", modelID: "fast")
                 modelOptionButton(label: "Smart", modelID: "smart")
+                modelOptionButton(label: "Auto", modelID: "auto")
             }
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.white.opacity(0.06))
+                    .fill(HomeTheme.fill(0.06))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -856,7 +857,7 @@ struct CompanionPanelView: View {
                 .padding(.vertical, 5)
                 .background(
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(isSelected ? Color.white.opacity(0.1) : Color.clear)
+                        .fill(isSelected ? HomeTheme.fill(0.1) : Color.clear)
                 )
         }
         .buttonStyle(.plain)
@@ -889,7 +890,7 @@ struct CompanionPanelView: View {
             .padding(.vertical, 10)
             .background(
                 RoundedRectangle(cornerRadius: DS.CornerRadius.medium, style: .continuous)
-                    .fill(Color.white.opacity(0.06))
+                    .fill(HomeTheme.fill(0.06))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: DS.CornerRadius.medium, style: .continuous)
@@ -933,7 +934,7 @@ struct CompanionPanelView: View {
             .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: DS.CornerRadius.medium, style: .continuous)
-                    .fill(Color.white.opacity(0.06))
+                    .fill(HomeTheme.fill(0.06))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: DS.CornerRadius.medium, style: .continuous)

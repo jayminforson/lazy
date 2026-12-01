@@ -19,44 +19,46 @@ enum DS {
     // MARK: - Color Tokens
 
     enum Colors {
+        // Surfaces, borders and text follow the Mac's light/dark appearance
+        // (dynamic colors via HomeTheme.adaptive); accents stay fixed.
 
         // ── Backgrounds ──────────────────────────────────────────────
         // Layered surfaces from deepest to most elevated.
         // Higher surfaces are lighter, creating a sense of depth.
 
         /// The deepest background — used for the main app window fill.
-        static let background = Color(hex: "#101211")
+        static let background = HomeTheme.adaptive(light: NSColor(hex: 0xF6F6F4), dark: NSColor(hex: 0x101211))
 
         /// First elevation layer — used for cards, sidebar, top bar backgrounds.
-        static let surface1 = Color(hex: "#171918")
+        static let surface1 = HomeTheme.adaptive(light: NSColor(hex: 0xFFFFFF), dark: NSColor(hex: 0x171918))
 
         /// Second elevation layer — used for input fields, elevated cards, chat bubbles.
-        static let surface2 = Color(hex: "#202221")
+        static let surface2 = HomeTheme.adaptive(light: NSColor(hex: 0xF0F0EE), dark: NSColor(hex: 0x202221))
 
         /// Third elevation layer — used for hover backgrounds on interactive elements.
-        static let surface3 = Color(hex: "#272A29")
+        static let surface3 = HomeTheme.adaptive(light: NSColor(hex: 0xE8E8E6), dark: NSColor(hex: 0x272A29))
 
         /// Fourth elevation layer — used for active/pressed states on interactive elements.
-        static let surface4 = Color(hex: "#2E3130")
+        static let surface4 = HomeTheme.adaptive(light: NSColor(hex: 0xE0E0DE), dark: NSColor(hex: 0x2E3130))
 
         // ── Borders ──────────────────────────────────────────────────
 
         /// Subtle border — used for card outlines, dividers, input field borders.
-        static let borderSubtle = Color(hex: "#373B39")
+        static let borderSubtle = HomeTheme.adaptive(light: NSColor(hex: 0xDADAD7), dark: NSColor(hex: 0x373B39))
 
         /// Strong border — used for focused inputs, hovered card outlines.
-        static let borderStrong = Color(hex: "#444947")
+        static let borderStrong = HomeTheme.adaptive(light: NSColor(hex: 0xC8C8C4), dark: NSColor(hex: 0x444947))
 
         // ── Text ─────────────────────────────────────────────────────
 
         /// Primary text — main body text, titles, headings.
-        static let textPrimary = Color(hex: "#ECEEED")
+        static let textPrimary = HomeTheme.adaptive(light: NSColor(hex: 0x1D1D1F), dark: NSColor(hex: 0xECEEED))
 
         /// Secondary text — descriptions, hints, muted labels.
-        static let textSecondary = Color(hex: "#ADB5B2")
+        static let textSecondary = HomeTheme.adaptive(light: NSColor(hex: 0x5E5E63), dark: NSColor(hex: 0xADB5B2))
 
         /// Tertiary text — very muted, used for section labels, timestamps, disabled text.
-        static let textTertiary = Color(hex: "#6B736F")
+        static let textTertiary = HomeTheme.adaptive(light: NSColor(hex: 0x8E8E93), dark: NSColor(hex: 0x6B736F))
 
         /// Text used on top of the accent fill (#2563eb blue), like the primary button label.
         /// White on #2563eb achieves ~5.1:1 contrast — WCAG AA compliant.

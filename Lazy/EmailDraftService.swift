@@ -3,8 +3,8 @@
 //  Clicky
 //
 //  M6.4 — reply drafting + approval binding, ported from Lazy's
-//  app/services/drafts.py: the exact DRAFT_SYSTEM_PROMPT, the Gemini fast
-//  model in the local-3B slot (strict $0 — same free key as the brain), a
+//  app/services/drafts.py: the exact DRAFT_SYSTEM_PROMPT, the Claude fast
+//  model (strict $0 — same free key as the brain, C3), a
 //  simple fallback reply when the model fails, and the SHA-256-prefix
 //  content hash that binds an approval to the exact body (PRD F-13 — an
 //  edit after approval invalidates it). The lifecycle (create → approve →
@@ -57,10 +57,10 @@ enum EmailDraftService {
         return parts.joined(separator: "\n\n")
     }
 
-    /// Generate the reply body. Gemini fast model; on any failure Lazy's
+    /// Generate the reply body. Claude fast model; on any failure Lazy's
     /// fallback: the user's instruction verbatim, else a simple ack.
     static func generateReplyBody(originalSubject: String, originalBody: String, userInstruction: String) async -> String {
-        if let body = await geminiDraft(subject: originalSubject, body: originalBody, instruction: userInstruction) {
+        if let body = await claudeDraft(subject: originalSubject, body: originalBody, instruction: userInstruction) {
             return body
         }
         if !userInstruction.isEmpty {
@@ -69,24 +69,26 @@ enum EmailDraftService {
         return "Thanks for your email. I'll get back to you soon."
     }
 
-    // MARK: - Gemini fast model (strict $0 free tier, key already on disk)
+    // MARK: - Claude fast model (fast tier, key already on disk)
 
-    private static func geminiDraft(subject: String, body: String, instruction: String) async -> String? {
-        let apiKey = GeminiBrainTransport.loadAPIKey()
-        guard !apiKey.isEmpty, let url = URL(string: GeminiBrainTransport.chatCompletionsEndpoint) else { return nil }
+    private static func claudeDraft(subject: String, body: String, instruction: String) async -> String? {
+        let apiKey = ClaudeBrainTransport.loadAPIKey()
+        guard !apiKey.isEmpty, let url = URL(string: ClaudeBrainTransport.messagesEndpoint) else { return nil }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 20
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        request.setValue(ClaudeBrainTransport.anthropicVersion, forHTTPHeaderField: "anthropic-version")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
+        // C3: no temperature — the draft runs at the API default (the
+        // Gemini-era temp 0.3 was dropped when this moved to Claude).
         let payload: [String: Any] = [
-            "model": GeminiBrainTransport.modelID(for: "fast"),
+            "model": ClaudeBrainTransport.modelID(for: "fast"),
             "max_tokens": draftTokens,
-            "temperature": 0.3,
+            "system": draftSystemPrompt,
             "messages": [
-                ["role": "system", "content": draftSystemPrompt],
                 ["role": "user", "content": makeDraftPrompt(originalSubject: subject, originalBody: body, userInstruction: instruction)]
             ]
         ]
@@ -96,9 +98,13 @@ enum EmailDraftService {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let choices = json["choices"] as? [[String: Any]],
-                  let content = (choices.first?["message"] as? [String: Any])?["content"] as? String
+                  let blocks = json["content"] as? [[String: Any]]
             else { return nil }
+            // Claude's Messages API returns content blocks, not a bare string.
+            let content = blocks
+                .filter { ($0["type"] as? String) == "text" }
+                .compactMap { $0["text"] as? String }
+                .joined(separator: "\n")
 
             var text = content.trimmingCharacters(in: .whitespacesAndNewlines)
             // Free models drift: strip wrapping quotes and a stray label

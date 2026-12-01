@@ -4,7 +4,7 @@ A **free, open-source AI companion for macOS** — a voice assistant that lives 
 
 ## Inspiration
 
-Lazy is an independent, free reimplementation **inspired by [HeyClicky]**, the polished commercial AI companion for macOS. It takes the same ideas — a voice companion at your notch, proactive suggestions, bundled skills, a desktop sticky board, mail triage with drafted replies — and rebuilds them from scratch for **$0**: a free Gemini API tier as the brain, with your own local [opencode](https://opencode.ai) server as the fallback. Lazy is not affiliated with, endorsed by, or connected to HeyClicky.
+Lazy is an independent, free reimplementation **inspired by [HeyClicky]**, the polished commercial AI companion for macOS. It takes the same ideas — a voice companion at your notch, proactive suggestions, bundled skills, a desktop sticky board, mail triage with drafted replies — and rebuilds them from scratch with **Claude as the brain** (your own API credits, hard-capped by a workspace spend limit), a Cloudflare worker as the cloud fallback, and Ollama for offline turns. Lazy is not affiliated with, endorsed by, or connected to HeyClicky.
 
 ## What it does
 
@@ -22,7 +22,7 @@ Lazy is an independent, free reimplementation **inspired by [HeyClicky]**, the p
 
 - macOS 14.2 or newer (Intel or Apple Silicon)
 - Xcode (the app is built with `Cmd+R`)
-- Optional: a free Gemini API key from [Google AI Studio](https://aistudio.google.com) — without one, the local opencode server handles the brain
+- Optional: a Claude API key from [console.anthropic.com](https://console.anthropic.com) — without one, a Cloudflare worker and local Ollama handle chat, but agent runs need the key
 - macOS permissions, requested on first run: Microphone, Screen Recording, Accessibility, Speech Recognition
 
 ## Getting started
@@ -32,19 +32,19 @@ git clone <this repo>
 open Lazy.xcodeproj   # then press Cmd+R in Xcode
 ```
 
-Optional — install the Gemini key (keeps it out of the repo, `600` perms):
+Optional — install the Claude key (keeps it out of the repo, `600` perms):
 
 ```sh
 mkdir -p ~/Library/Application\ Support/com.yourcompany.leanring-buddy
-printf '%s' 'YOUR_FREE_GEMINI_KEY' > ~/Library/Application\ Support/com.yourcompany.leanring-buddy/gemini-api-key
-chmod 600 ~/Library/Application\ Support/com.yourcompany.leanring-buddy/gemini-api-key
+printf '%s' 'YOUR_CLAUDE_API_KEY' > ~/Library/Application\ Support/com.yourcompany.leanring-buddy/claude-api-key
+chmod 600 ~/Library/Application\ Support/com.yourcompany.leanring-buddy/claude-api-key
 ```
 
 Then talk to it: hold `ctrl+option`, say "turn on dark mode" — it's on before you release the key.
 
 ## Notes
 
-- **Strictly $0**: free tiers and local services only — no paid API, no subscription, no telemetry account.
+- **No subscription, no telemetry**: the app itself is free (MIT). The brain runs on your own Claude API credits — hard-capped by a workspace spend limit — with free/local fallbacks (a Cloudflare worker, Ollama) throughout.
 - The built app is **Lazy.app**; the Xcode project/target is internally still named `Clicky` (legacy), and the bundle id is deliberately kept stable so macOS permissions carry over across builds.
 - It's a menu-bar app: no Dock icon, no login-item requirement (both togglable in Settings).
 

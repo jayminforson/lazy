@@ -27,14 +27,16 @@ extension CompanionManager {
         if nsError.domain == "ElevenLabsTTS" {
             return "my voice service failed, so I'm using my system voice."
         }
-        if let transport = error as? GeminiBrainTransport.TransportError,
+        if let transport = error as? ClaudeBrainTransport.TransportError,
            case .turnTimedOut = transport {
-            // M4.5d watchdog — honest about the wait, never pretends an answer exists.
+            // C1 — the Claude link's own watchdog, same honest wording.
             return "my brain took too long to answer, so I stopped waiting — try asking me again."
         }
         if lower.contains("free tier") || lower.contains("rate limit")
             || lower.contains("too many requests") || lower.contains("http 429") {
-            return "my free brain is rate-limited right now — try again in a minute."
+            // "brain" not "free brain" — post-C1 the link is pay-per-use
+            // (a 429 can be a spend-limit hit, not a free-tier drain).
+            return "my brain is rate-limited right now — try again in a minute."
         }
         if lower.contains("http 500") || lower.contains("http 502") || lower.contains("http 503")
             || lower.contains("http 504") || lower.contains("service unavailable")
@@ -44,7 +46,7 @@ extension CompanionManager {
         }
         if lower.contains("connection") || lower.contains("network") || lower.contains("not connected")
             || lower.contains("did not start") || lower.contains("server did not") || lower.contains("offline") {
-            return "I can't reach my local brain — is the opencode server running?"
+            return "I can't reach my brain right now — check your internet connection."
         }
         return "something went wrong: \(String(text.prefix(140)))"
     }
@@ -53,7 +55,7 @@ extension CompanionManager {
     /// route through `classifyResponseError`, which is the BRAIN classifier:
     /// an offline ElevenLabs error contains "offline", so it matched that
     /// branch and the chip (and, with no reply text, the speech) reported
-    /// "I can't reach my local brain — is the opencode server running?" at
+    /// "I can't reach my local brain" (the old opencode-era line) at
     /// the exact moment the local brain had answered perfectly. A dead
     /// voice service is not a dead brain, and the two must never be
     /// confused again.

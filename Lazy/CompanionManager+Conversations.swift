@@ -3,7 +3,7 @@
 //  Lazy
 //
 //  M8 — chats become real conversations: each one owns its transcript AND
-//  its brain memory (per-conversation Gemini history key), the notch sheet
+//  its brain memory (per-conversation brain history key), the notch sheet
 //  always opens on a fresh (empty) draft, and the header's Recents toggle
 //  lists past chats grouped ChatGPT-style (Today / Yesterday / Previous
 //  7 days / Older). One UserDefaults store, JSON-encoded, same pattern the
@@ -71,7 +71,7 @@ extension CompanionManager {
     private func migrateLegacyChatIfNeeded() {
         let legacyMessagesKey = "clickyChatMessages"
         let legacyMessagesData = UserDefaults.standard.data(forKey: legacyMessagesKey)
-        let legacyBrainData = GeminiBrainTransport.legacyHistoryData()
+        let legacyBrainData = ClaudeBrainTransport.legacyHistoryData()
         guard legacyMessagesData != nil || legacyBrainData != nil else { return }
 
         if conversations.isEmpty {
@@ -96,13 +96,13 @@ extension CompanionManager {
                 )
                 conversations = [imported]
                 if let legacyBrainData {
-                    GeminiBrainTransport.storeHistoryData(legacyBrainData, for: imported.id)
+                    ClaudeBrainTransport.storeHistoryData(legacyBrainData, for: imported.id)
                 }
             }
         }
 
         UserDefaults.standard.removeObject(forKey: legacyMessagesKey)
-        GeminiBrainTransport.removeLegacyHistoryData()
+        ClaudeBrainTransport.removeLegacyHistoryData()
         persistConversations()
     }
 
@@ -127,7 +127,7 @@ extension CompanionManager {
             currentTurnConversationID = nil
         }
         conversationHistory = []
-        geminiBrainTransport.activateBrainHistory(for: nil)
+        claudeBrainTransport.activateBrainHistory(for: nil)
     }
 
     /// Creates + activates a conversation. Called from respond() when the
@@ -147,7 +147,7 @@ extension CompanionManager {
         conversations.append(conversation)
         activeConversationID = conversation.id
         conversationHistory = []
-        geminiBrainTransport.activateBrainHistory(for: conversation.id)
+        claudeBrainTransport.activateBrainHistory(for: conversation.id)
         evictOverCap(keeping: conversation.id)
         persistConversations()
         return conversation
@@ -164,23 +164,38 @@ extension CompanionManager {
         }
         activeConversationID = id
         conversationHistory = Self.servePairs(from: conversation.messages)
-        geminiBrainTransport.activateBrainHistory(for: id)
+        claudeBrainTransport.activateBrainHistory(for: id)
     }
 
     /// Hover-✕ in Recents. Deleting the open conversation drops back to the
     /// fresh draft; the brain key is removed with it.
     func deleteConversation(id: UUID) {
         conversations.removeAll { $0.id == id }
-        GeminiBrainTransport.deleteBrainHistory(for: id)
+        ClaudeBrainTransport.deleteBrainHistory(for: id)
         if currentTurnConversationID == id {
             currentTurnConversationID = nil
         }
         if activeConversationID == id {
             activeConversationID = nil
             conversationHistory = []
-            geminiBrainTransport.activateBrainHistory(for: nil)
+            claudeBrainTransport.activateBrainHistory(for: nil)
         }
         persistConversations()
+    }
+
+    /// Settings → "Delete all chats": every conversation and its brain
+    /// memory go; Clicky lands on a fresh, empty chat.
+    func deleteAllConversations() {
+        for conversation in conversations {
+            ClaudeBrainTransport.deleteBrainHistory(for: conversation.id)
+        }
+        conversations.removeAll()
+        currentTurnConversationID = nil
+        activeConversationID = nil
+        conversationHistory = []
+        claudeBrainTransport.activateBrainHistory(for: nil)
+        persistConversations()
+        BrainLog.line("chats: deleted all conversations")
     }
 
     // MARK: - Transcript append (the old appendChatMessage, re-routed)
@@ -219,6 +234,28 @@ extension CompanionManager {
         persistConversations()
     }
 
+    /// C8 — posts a message into a SPECIFIC conversation (a background
+    /// agent's outcome belongs to the chat that launched it, even after the
+    /// user moved on). Falls back to the normal routing when that
+    /// conversation is gone or unknown.
+    func appendChatMessage(role: ChatMessageRole, text: String, toConversation conversationID: UUID?) {
+        guard let conversationID,
+              let index = conversations.firstIndex(where: { $0.id == conversationID }) else {
+            appendChatMessage(role: role, text: text)
+            return
+        }
+        let message = ChatMessage(id: UUID(), role: role, text: text, sentAt: Date())
+        conversations[index].messages.append(message)
+        conversations[index].updatedAt = message.sentAt
+        if conversations[index].messages.count > Self.maximumPersistedChatMessageCount {
+            conversations[index].messages.removeFirst(
+                conversations[index].messages.count - Self.maximumPersistedChatMessageCount
+            )
+        }
+        evictOverCap(keeping: conversations[index].id)
+        persistConversations()
+    }
+
     private func currentConversationIndex() -> Int? {
         if let turnID = currentTurnConversationID,
            let turnIndex = conversations.firstIndex(where: { $0.id == turnID }) {
@@ -238,7 +275,7 @@ extension CompanionManager {
         let oldestFirst = conversations.sorted { $0.updatedAt < $1.updatedAt }
         for conversation in oldestFirst where excess > 0 && conversation.id != protectedID {
             conversations.removeAll { $0.id == conversation.id }
-            GeminiBrainTransport.deleteBrainHistory(for: conversation.id)
+            ClaudeBrainTransport.deleteBrainHistory(for: conversation.id)
             excess -= 1
         }
     }
